@@ -14,6 +14,10 @@
   <name>DeepStorage :: chunk-service</name>
   <description>Chunking, content-addressed blob storage, and the metadata KV.</description>
 
+  <properties>
+    <rocksdb.version>10.10.1.1</rocksdb.version>
+  </properties>
+
   <dependencies>
     <!-- starter-webmvc, not the deprecated starter-web. Tomcat stays: Undertow is not
          Servlet 6.1 compatible. -->
@@ -24,6 +28,16 @@
     <dependency>
       <groupId>com.deepstorage</groupId>
       <artifactId>common</artifactId>
+    </dependency>
+
+    <!-- Embedded LSM store for object metadata and chunk reference counts. Not managed by
+         spring-boot-dependencies, so the version is pinned here. The jar carries the native
+         library for every supported platform, including osx-arm64, so there is nothing to
+         install. -->
+    <dependency>
+      <groupId>org.rocksdb</groupId>
+      <artifactId>rocksdbjni</artifactId>
+      <version>${rocksdb.version}</version>
     </dependency>
 
     <dependency>

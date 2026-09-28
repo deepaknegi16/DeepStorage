@@ -11,7 +11,7 @@ its metadata, list by prefix, delete it and have unreferenced chunks reclaimed.
 | Module | Port | Responsibility |
 |---|---|---|
 | `data-service` | 8080 | Public API. Validates, streams the body through, forwards errors. Stateless. |
-| `chunk-service` | 8081 | Chunking, blob storage, and the metadata KV. The only process that touches disk. |
+| `chunk-service` | 8081 | Chunking, blob storage, and the persistent metadata KV (RocksDB). The only process that touches disk. |
 | `common` | — | The wire DTOs and key validation both share. |
 
 ```
@@ -20,7 +20,7 @@ client ──────────────────► data-service �
         GET /objects/{key}    (:8080)                              (:8081)
                                                                      │
                                           Chunker ── BlobStore ── MetadataStore
-                                        (4 MiB fixed)  (./data)   (in-memory KV)
+                                        (4 MiB fixed)  (./data)   (RocksDB, ./data/metadata)
 ```
 
 Neither process ever holds a whole object in memory. A 2 GiB upload flows
@@ -73,15 +73,24 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 |---|---|---|
 | `deepstorage.storage.root` | `./data` | chunk-service: holds `blobs/` and `tmp/` |
 | `deepstorage.storage.chunk-size` | `4MB` | chunk-service. Changing it does not rewrite existing objects |
+| `deepstorage.metadata.engine` | `rocksdb` | chunk-service: `rocksdb` (persistent) or `memory` (lost on restart) |
+| `deepstorage.metadata.directory` | `<storage root>/metadata` | chunk-service |
+| `deepstorage.metadata.sync-writes` | `true` | chunk-service: fsync each metadata write before acknowledging it |
 | `deepstorage.chunk-service.base-url` | `http://localhost:8081` | data-service |
 | `server.tomcat.threads.max` | `32` (chunk-service) | One chunk-size buffer per in-flight upload thread, so worst-case upload buffers are `threads.max × chunk-size` |
 
 ## Verifying
 
 ```bash
-./mvnw verify                      # unit, slice, and integration tests
+./mvnw verify                      # 185 unit, slice, and integration tests
 scripts/e2e.sh                     # 42 checks against two running services
+scripts/durability.sh              # 13 checks: metadata survives a chunk-service restart
 ```
+
+`scripts/durability.sh` restarts chunk-service mid-run, so unlike the others it manages that
+process itself; data-service must already be up. The sharp check in it is not that the objects
+come back but that the *reference counts* do — if counts were lost and rebuilt as 1, deleting one
+of two objects sharing a chunk would unlink a blob the other still needs.
 
 `scripts/e2e.sh` covers the round trip, deterministic chunking, dedup, empty objects,
 overwrite, listing, error shapes, container URI handling, and blob reclamation. It counts blob
@@ -104,9 +113,27 @@ curl -o /tmp/big.out http://localhost:8080/objects/big.bin
 cmp /tmp/big.bin /tmp/big.out
 ```
 
-Last measured: 2 GiB up in 10.2 s and back in 2.2 s, byte-identical, with resident set sizes of
-122 MiB (chunk-service) and 155 MiB (data-service) against 256 MiB heaps. The all-zeros fixture
-also collapses to a single blob with 512 references, which delete reclaims.
+Last measured: 2 GiB up in 12.2 s and back in 4.2 s, byte-identical, **23 MiB resident per
+process** against 256 MiB heaps, zero OOM events. RocksDB's off-heap footprint does not change
+that materially — the metadata for a 2 GiB object is 228 KB. The all-zeros fixture also collapses
+to a single blob with 512 references, which survives a restart and is reclaimed on delete.
+
+### Metadata durability, and what it costs
+
+`sync-writes: true` fsyncs each metadata write, so a `201` can never outlive the metadata it
+reports: the blob is already fsynced before its rename, so the whole write path is durable before
+the response is sent.
+
+The cost is real and worth knowing. Measured on this machine, an fsync adds **~8 ms per metadata
+write** (64 KiB objects: 25.0 ms each with sync on, 17.1 ms with it off — treat the delta as the
+signal, since the absolute figures are dominated by per-request `curl` startup). Because ingest
+retains each chunk as a separate durable write, a large upload pays one fsync *per chunk*: the
+2 GiB case above is 12.2 s with sync on versus 8.7 s with the in-memory store.
+
+Batching an upload's retains into the commit would reduce that to one fsync per object. It is not
+done yet because it needs care: retain-before-write exists so a concurrent delete cannot sweep a
+blob mid-upload, so the pins must stay visible to other threads even if they are not yet durable.
+See [docs/LLD.md](docs/LLD.md) §6 for the reasoning.
 
 ## Documentation
 
@@ -144,10 +171,16 @@ chunk 7 after `Content-Length` had already been sent.
 
 ## Known limits
 
-- **Metadata is in memory and lost on restart**, which also means **chunk-service must run as a
-  single instance** — a second replica would serve a disjoint view of storage. data-service
-  scales freely. Both limits are fixed by the same work: a persistent, shared `MetadataStore`.
-  After a restart every blob on disk is orphaned and unreferenced.
+- **chunk-service must run as a single instance.** RocksDB is embedded and holds an exclusive
+  lock on its directory, so a second instance pointed at the same storage root fails to start
+  rather than corrupting anything — the constraint is enforced, not just documented. Sharing the
+  storage tier needs a networked metadata service or key-space sharding. data-service scales
+  freely.
+- **Ingest fsyncs once per chunk**, so large uploads pay for durability linearly in chunk count.
+  See *Metadata durability* above.
+- **There is no orphan sweep.** A crash between writing a blob and committing its object leaves
+  an unreferenced blob behind. The window is now small — before persistence, *every* blob was
+  orphaned by a restart — but reclaiming it still needs a pass comparing `blobs/` against the KV.
 - No authentication, no multipart upload, no range reads, no replication.
 - Fixed-size chunking means inserting bytes near the start of an object re-chunks the rest.
   `Chunker` is the seam for content-defined chunking.

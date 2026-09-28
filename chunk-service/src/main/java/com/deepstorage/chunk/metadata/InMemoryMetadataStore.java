@@ -2,7 +2,6 @@ package com.deepstorage.chunk.metadata;
 
 import com.deepstorage.common.api.ObjectMetadata;
 import com.deepstorage.common.api.ObjectSummary;
-import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -30,7 +29,6 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * <p>A {@link TreeMap} rather than a hash map, so prefix listings are an ordered range scan and
  * results come out sorted by key &mdash; the same shape a RocksDB iterator would give.
  */
-@Component
 public final class InMemoryMetadataStore implements MetadataStore {
 
     private final NavigableMap<String, ObjectMetadata> objects = new TreeMap<>();

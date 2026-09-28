@@ -1,0 +1,227 @@
+package com.deepstorage.chunk.metadata;
+
+import com.deepstorage.common.api.ObjectMetadata;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Runs the whole {@link MetadataStoreContractTest} against RocksDB, then adds the properties that
+ * only a persistent store can have.
+ */
+@DisplayName("RocksDbMetadataStore")
+class RocksDbMetadataStoreTest extends MetadataStoreContractTest {
+
+    @TempDir
+    Path tempDir;
+
+    private RocksDbMetadataStore rocks;
+
+    /**
+     * fsync is off for the contract suite. Those tests make thousands of writes — the 16-thread
+     * concurrency case alone makes over six thousand — and fsyncing each would measure the disk
+     * rather than the logic. Durability is covered separately in {@link Persistence}, and the
+     * production default is sync-on.
+     */
+    @Override
+    protected MetadataStore createStore() {
+        rocks = new RocksDbMetadataStore(tempDir.resolve("metadata"), false);
+        return rocks;
+    }
+
+    @Override
+    protected int refCount(String hash) {
+        return rocks.refCount(hash);
+    }
+
+    @Override
+    protected Map<String, Integer> refCounts() {
+        return rocks.refCounts();
+    }
+
+    @Override
+    protected int objectCount() {
+        return rocks.objectCount();
+    }
+
+    private static ObjectMetadata sample(String key, String... chunkHexHashes) {
+        return new ObjectMetadata(key, chunkHexHashes.length * 4096L, hash("etag-" + key),
+                "application/octet-stream", Instant.parse("2026-09-28T10:15:30.123456789Z"),
+                List.of(chunkHexHashes));
+    }
+
+    /** Chunk hashes must be real 32-byte SHA-256 hex, so derive one deterministically from a label. */
+    private static String hash(String label) {
+        try {
+            return HexFormat.of().formatHex(
+                    java.security.MessageDigest.getInstance("SHA-256").digest(label.getBytes()));
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Nested
+    @DisplayName("persistence")
+    class Persistence {
+
+        private Path dir;
+
+        private RocksDbMetadataStore open(boolean sync) {
+            return new RocksDbMetadataStore(dir, sync);
+        }
+
+        @Test
+        @DisplayName("objects and reference counts survive a close and reopen")
+        void survivesRestart() {
+            dir = tempDir.resolve("restart");
+            String a = hash("A");
+            String b = hash("B");
+            ObjectMetadata report = sample("docs/report.bin", a, b, a);   // 'a' twice, deliberately
+
+            // fsync on here: this is the durability path the service actually runs.
+            try (RocksDbMetadataStore first = open(true)) {
+                first.retain(a);
+                first.retain(b);
+                first.retain(a);
+                assertEquals(List.of(), first.commit(report));
+                assertEquals(2, first.refCount(a));
+                assertEquals(1, first.refCount(b));
+            }
+
+            try (RocksDbMetadataStore reopened = open(true)) {
+                ObjectMetadata recovered = reopened.get("docs/report.bin").orElseThrow();
+
+                assertEquals(report, recovered, "every field must round-trip through the codec");
+                assertEquals(List.of(a, b, a), recovered.chunkHashes(),
+                        "chunk order and repeats must survive, or reassembly produces wrong bytes");
+                assertEquals(2, reopened.refCount(a), "an occurrence count must survive");
+                assertEquals(1, reopened.refCount(b));
+                assertEquals(1, reopened.objectCount());
+            }
+        }
+
+        @Test
+        @DisplayName("a delete is durable, and the reclaimed chunks stay reclaimed")
+        void deleteIsDurable() {
+            dir = tempDir.resolve("delete");
+            String a = hash("A");
+
+            try (RocksDbMetadataStore first = open(true)) {
+                first.retain(a);
+                first.commit(sample("gone.bin", a));
+                assertEquals(List.of(a), first.delete("gone.bin").orElseThrow().orphans());
+            }
+
+            try (RocksDbMetadataStore reopened = open(true)) {
+                assertEquals(Optional.empty(), reopened.get("gone.bin"));
+                assertEquals(0, reopened.objectCount());
+                assertEquals(Map.of(), reopened.refCounts(), "a reclaimed chunk must not come back");
+            }
+        }
+
+        @Test
+        @DisplayName("an overwrite is durable: the new chunk list is what reopens")
+        void overwriteIsDurable() {
+            dir = tempDir.resolve("overwrite");
+            String a = hash("A");
+            String b = hash("B");
+            String c = hash("C");
+            String d = hash("D");
+
+            try (RocksDbMetadataStore first = open(true)) {
+                for (String h : List.of(a, b, c)) {
+                    first.retain(h);
+                }
+                first.commit(sample("report.bin", a, b, c));
+                for (String h : List.of(a, b, d)) {
+                    first.retain(h);
+                }
+                assertEquals(List.of(c), first.commit(sample("report.bin", a, b, d)),
+                        "only the chunk the new version dropped is orphaned");
+            }
+
+            try (RocksDbMetadataStore reopened = open(true)) {
+                assertEquals(List.of(a, b, d), reopened.get("report.bin").orElseThrow().chunkHashes());
+                assertEquals(1, reopened.refCount(a));
+                assertEquals(0, reopened.refCount(c));
+            }
+        }
+
+        @Test
+        @DisplayName("prefix listing works against a reopened store")
+        void listingSurvivesRestart() {
+            dir = tempDir.resolve("listing");
+            try (RocksDbMetadataStore first = open(false)) {
+                for (String key : List.of("docs/a.bin", "docs/b.bin", "images/c.bin")) {
+                    String h = hash(key);
+                    first.retain(h);
+                    first.commit(sample(key, h));
+                }
+            }
+
+            try (RocksDbMetadataStore reopened = open(false)) {
+                MetadataStore.ListPage page = reopened.list("docs/", 10);
+
+                assertEquals(List.of("docs/a.bin", "docs/b.bin"),
+                        page.objects().stream().map(o -> o.key()).toList());
+                assertFalse(page.truncated());
+            }
+        }
+
+        @Test
+        @DisplayName("an empty object survives, still pinning nothing")
+        void emptyObjectSurvivesRestart() {
+            dir = tempDir.resolve("empty");
+            try (RocksDbMetadataStore first = open(true)) {
+                first.commit(sample("empty.txt"));
+            }
+
+            try (RocksDbMetadataStore reopened = open(true)) {
+                assertEquals(List.of(), reopened.get("empty.txt").orElseThrow().chunkHashes());
+                assertEquals(Map.of(), reopened.refCounts());
+            }
+        }
+
+        /**
+         * RocksDB takes an exclusive lock on its directory, so this is the mechanism that makes
+         * running two chunk-service instances against one storage root fail loudly at startup
+         * instead of quietly corrupting state.
+         */
+        @Test
+        @DisplayName("a second store on the same directory refuses to open")
+        void directoryIsExclusive() {
+            dir = tempDir.resolve("exclusive");
+            try (RocksDbMetadataStore first = open(true)) {
+                IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> open(true));
+
+                assertTrue(thrown.getMessage().contains("another chunk-service instance"),
+                        () -> "the message should point at the real cause, was: " + thrown.getMessage());
+                assertEquals(0, first.objectCount(), "the first store stays usable");
+            }
+        }
+
+        @Test
+        @DisplayName("the directory is created if it does not exist")
+        void createsItsDirectory() {
+            dir = tempDir.resolve("deeply/nested/metadata");
+            try (RocksDbMetadataStore store = open(true)) {
+                assertTrue(Files.isDirectory(dir));
+                assertEquals(0, store.objectCount());
+            }
+        }
+    }
+}

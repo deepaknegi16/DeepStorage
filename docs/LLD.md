@@ -1,6 +1,6 @@
 # DeepStorage — Low Level Design
 
-**Status:** Milestone 1 implemented and verified · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-09-28
+**Status:** Milestone 1 implemented and verified; metadata persistence added · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-09-28
 
 Companion to the [HLD](HLD.md), which covers context and rationale. This document covers
 mechanics: types, contracts, algorithms, concurrency, failure handling, and the test that pins
@@ -23,10 +23,11 @@ DeepStorage/
 │       └── InternalHeaders       header name constants for the internal hop
 ├── chunk-service/                Spring Boot app, :8081
 │   └── com.deepstorage.chunk
-│       ├── config/               StorageProperties, StorageConfig
+│       ├── config/               StorageProperties, MetadataProperties, StorageConfig
 │       ├── chunk/                ChunkSink, Chunker, FixedSizeChunker
 │       ├── blob/                 BlobStore, FileSystemBlobStore
-│       ├── metadata/             MetadataStore, InMemoryMetadataStore
+│       ├── metadata/             MetadataStore, InMemoryMetadataStore,
+│       │                         RocksDbMetadataStore, MetadataCodec
 │       ├── service/              ObjectStorageService, ObjectReadHandle
 │       └── web/                  InternalObjectController, ApiExceptionHandler,
 │                                 ObjectNotFoundException
@@ -35,12 +36,18 @@ DeepStorage/
 │       ├── config/               DeepStorageProperties, ChunkServiceClientConfig
 │       ├── client/               ChunkServiceClient, UpstreamProblemException
 │       └── web/                  ObjectController, ApiExceptionHandler
-└── scripts/e2e.sh
+└── scripts/
+    ├── e2e.sh                    42 checks against two running services
+    └── durability.sh             13 checks; restarts chunk-service itself
 ```
 
 `common` declares no `spring-boot-maven-plugin`; the parent holds it only in
 `<pluginManagement>`, so `common` stays a plain jar while each service opts in and produces a
 boot jar.
+
+RocksDB (`org.rocksdb:rocksdbjni`) is not managed by `spring-boot-dependencies`, so its version is
+pinned in `chunk-service/pom.xml`. The jar carries a native library per platform, `osx-arm64`
+included, so there is nothing to install.
 
 **Boot 4 starter names matter.** `spring-boot-starter-webmvc` (not the deprecated
 `-web`), and data-service additionally needs **`spring-boot-starter-restclient`** — `RestClient`
@@ -217,9 +224,9 @@ for (String hash : hashes) {
 ```
 
 Iterating the list means a hash appearing twice is released twice — occurrence symmetry (HLD
-§6.2). Underflow **throws** rather than drifting: a store that quietly loses count would report
+§8.2). Underflow **throws** rather than drifting: a store that quietly loses count would report
 live blobs as reclaimable. Call sites that unwind a failed upload guard the throw so it cannot
-mask an original error (§6.2 below).
+mask an original error (§8.2 below).
 
 ### `commit`
 
@@ -252,9 +259,115 @@ semantics, and `invariantHoldsUnderConcurrentMutation` — 16 threads × 400 mix
 
 ---
 
-## 6. `ObjectStorageService`
+## 6. `RocksDbMetadataStore`
 
-### 6.1 Ingest
+The default implementation. Two column families mirror the interface's two keyspaces:
+
+| Column family | Key | Value |
+|---|---|---|
+| `objects` | UTF-8 object key | `MetadataCodec` object record |
+| `chunk_refs` | raw 32-byte chunk hash | big-endian `i64` count |
+
+RocksDB requires the `default` column family to be opened even though nothing uses it.
+
+### Why a lock *and* a `WriteBatch`
+
+They provide different properties and neither replaces the other.
+
+`WriteBatch` makes a mutation apply atomically across both column families, so a reader never sees
+an object installed without its reference counts. What it does not do is make a read-modify-write
+atomic: adjusting a count means reading it, adding, and writing back, so two threads could both
+read 1 and both write 2. The `ReentrantReadWriteLock` closes that.
+
+`TransactionDB` with `getForUpdate` would also close it, and was rejected: RocksDB is embedded and
+therefore single-process by construction, so in-process locking is not merely sufficient but
+complete, and adding a transaction layer would mean two concurrency-control mechanisms to reason
+about instead of one. The lock also already exists for the in-memory implementation, so the two
+stores share one concurrency model.
+
+So: **the lock provides isolation, the batch provides atomic durable application.**
+
+### Durability
+
+`WriteOptions.setSync(true)` by default, so a metadata write is fsynced before it is acknowledged.
+Combined with the blob's own `FileChannel.force(true)` before its rename, the whole write path is
+durable before a `201` is sent — a response can never outlive the data it reports.
+
+Measured cost on a 2020-era SSD: **~8 ms per fsync** (64 KiB objects at 25.0 ms with sync on
+versus 17.1 ms off; absolute figures are dominated by per-request `curl` startup, so the delta is
+the signal). Because `ObjectStorageService` retains each chunk as a separate call, ingest performs
+**one fsync per chunk plus one for the commit** — the whole of the 8.7 s → 12.2 s regression on the
+2 GiB case.
+
+Batching an upload's retains into its commit would make that one fsync per object. It is
+deliberately *not* done here, because retain-before-write exists so a concurrent delete cannot
+sweep a blob mid-upload (§8.1): the pins must be visible to other threads from the moment each
+chunk is written, even if they are not yet on disk. Deferring them to commit therefore needs a
+separate in-memory pin set, which is a design change rather than a configuration one. Relaxing to
+`sync-writes=false` and relying on the WAL being a sequential log — so the commit's fsync also
+persists the preceding retains — looks sound but depends on WAL-rotation behaviour that has not
+been verified here, and is not something to assume for a durability guarantee.
+
+### Listing
+
+`RocksIterator` seeded with `seek(prefix)`, stopping at the first key that does not match, with an
+`iterateUpperBound` so RocksDB ends the scan itself rather than the loop reading past the range.
+The bound is the prefix with its last non-`0xFF` byte incremented; an empty or all-`0xFF` prefix
+has no successor, so the scan runs to the end of the column family.
+
+Keys are UTF-8 and RocksDB's default comparator is bytewise, which for UTF-8 is exactly code-point
+order. That matches `TreeMap`'s ordering for every key in the Basic Multilingual Plane; the two
+differ only for supplementary characters, where Java's `String.compareTo` compares UTF-16
+surrogate pairs rather than code points.
+
+### Lifecycle
+
+`close()` releases the column family handles, then the database, then the options objects — in that
+order, because the JNI layer must not free memory the native side still references. The bean
+declares `destroyMethod = "close"` so Spring closes it on shutdown; leaking it would leave the
+exclusive directory lock held and stop the next start.
+
+Opening a directory another instance already holds fails with a message naming that cause, which
+is what turns the single-instance constraint from documentation into an enforced invariant.
+
+---
+
+## 7. `MetadataCodec`
+
+The durable value format. Object record:
+
+```
+u8    version                  (currently 1)
+utf   key                      (length-prefixed modified UTF-8)
+i64   size
+utf   contentType
+i64   createdAt epoch seconds
+i32   createdAt nanos-of-second
+i32   chunk count
+32B   chunk hash, raw          x chunk count, in order
+32B   etag, raw
+```
+
+The etag trails the chunk list so decoding is a single forward pass with no seeking. Reference
+counts are a big-endian `i64` — eight bytes because a count is the number of chunk *occurrences*,
+which for a large, highly duplicated store can exceed an int; big-endian so bytewise order matches
+numeric order, which costs nothing and keeps values readable in a hex dump.
+
+**Why not JSON.** These bytes must still decode after a library upgrade years from now. A JSON
+mapper would tie the format to its own conventions — how it renders an `Instant`, how it treats
+unknown or reordered fields, what changes next major version. An explicit codec makes the format
+ours, and the leading version byte makes a change deliberate and detectable: an unknown version is
+refused rather than misread, because a partial decode would surface later as a chunk list pointing
+at blobs that do not exist.
+
+It is also half the size. Chunk hashes dominate the payload at one per 4 MiB of object, and 32 raw
+bytes beat 64 hex characters: a 1 TiB object needs ~8 MiB of hashes here versus ~17 MiB as hex.
+
+---
+
+## 8. `ObjectStorageService`
+
+### 8.1 Ingest
 
 ```java
 MessageDigest objectDigest = newSha256();
@@ -289,7 +402,7 @@ Three things worth naming:
 - **The unwind is in a `finally`.** Retain-first makes it exact: the chunks written so far are
   pinned, so releasing precisely those pins identifies precisely the blobs to reclaim.
 
-### 6.2 Failure handling
+### 8.2 Failure handling
 
 | Failure | Behaviour |
 |---|---|
@@ -302,7 +415,7 @@ Three things worth naming:
 **Tests:** `failedUploadLeavesNothingBehind`, `failedOverwriteLeavesPreviousVersionIntact`,
 `failedUploadSharingChunksWithALiveObject` (the unwind must drop only its *own* references).
 
-### 6.3 Reads — `ObjectReadHandle`
+### 8.3 Reads — `ObjectReadHandle`
 
 ```java
 public interface ObjectReadHandle extends AutoCloseable {
@@ -321,9 +434,9 @@ open*, then asserts the bytes still stream correctly and the blobs are reclaimed
 
 ---
 
-## 7. HTTP layer
+## 9. HTTP layer
 
-### 7.1 Public API (data-service)
+### 9.1 Public API (data-service)
 
 | Method | Path | Success | Notes |
 |---|---|---|---|
@@ -348,7 +461,7 @@ Four routing details that each have a failure mode:
   leaving `getInputStream()` empty — so accepting one would store a zero-byte object and report
   success. This is also why `curl -d` must never be used against this API.
 
-### 7.2 Internal API (chunk-service)
+### 9.2 Internal API (chunk-service)
 
 Same verbs under `/internal/objects`, with the key as a **query parameter**
 (`?key=<urlencoded>`) rather than in the path. On this hop we control both ends, and a query
@@ -357,7 +470,7 @@ parameter avoids container path handling entirely — no encoded-slash rejection
 `X-DeepStorage-Object-Content-Type`, because `Content-Type` on that request describes the body
 (always `application/octet-stream`).
 
-### 7.3 Key validation — `ObjectKeys`
+### 9.3 Key validation — `ObjectKeys`
 
 Rejects: empty; over 1024 UTF-8 **bytes** (not chars); control characters (`< 0x20`,
 `0x7F–0x9F`); empty segments (`//`, trailing `/`); `.` and `..` segments.
@@ -384,7 +497,7 @@ way, because blobs are addressed by hash and never by key.
 > running server, and the slice test covers only container-independent cases. This was found by
 > running the service, not by reading the code.
 
-### 7.4 Error model
+### 9.4 Error model
 
 RFC 9457 `ProblemDetail` on both services (`spring.mvc.problemdetails.enabled: true`).
 
@@ -402,7 +515,7 @@ edge and inside. Error bodies are small by construction, so buffering them is sa
 
 ---
 
-## 8. Streaming transport
+## 10. Streaming transport
 
 The single most failure-prone part of the design, so each choice is explicit.
 
@@ -453,21 +566,31 @@ clearer and free of the converter's length quirk.
 
 ---
 
-## 9. Test strategy
+## 11. Test strategy
 
 | Suite | Count | What it pins |
 |---|---|---|
 | `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
 | `FileSystemBlobStoreTest` | 11 | Fan-out path, offset/length slicing, idempotent `put`, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
-| `InMemoryMetadataStoreTest` | 29 | **Overwrite orphan set**, occurrence symmetry, unbalanced release, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant |
+| `MetadataStoreContractTest` | 29 **× 2 stores** | **Overwrite orphan set**, occurrence symmetry, unbalanced release, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
+| `RocksDbMetadataStoreTest.Persistence` | 7 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; durable delete and overwrite; listing after restart; exclusive directory lock |
+| `MetadataCodecTest` | 25 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records |
 | `ObjectStorageServiceTest` | 17 | Real chunker + blob store + KV together: round trip, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios |
 | `InternalObjectControllerIntegrationTest` | 11 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys |
 | `ObjectControllerTest` | 14 | Routing, key capture, HEAD not downloading, route precedence, error forwarding |
-| **Total automated** | **124** | |
+| **Total automated** | **185** | |
 | `scripts/e2e.sh` | 42 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling |
+| `scripts/durability.sh` | 13 checks | Restarts chunk-service; asserts recovery and that a second instance refuses the same root |
 
-Two deliberate choices about *how* these test:
+Three deliberate choices about *how* these test:
+
+- **The metadata suite is a contract test, not two parallel suites.** The whole claim of adding
+  persistence is that nothing observable changes, so every behaviour is asserted of both
+  implementations from one source. Writing it this way immediately surfaced something a duplicated
+  suite would have hidden: the original fixtures used symbolic hashes like `"A"`, which the
+  in-memory map accepted and a store holding hashes as 32 raw bytes cannot. The fixtures were
+  wrong about the domain — a chunk hash is a SHA-256 digest — and the contract test is what said so.
 
 - **The integration test drives `java.net.http.HttpClient`, not a Spring test client**, because
   two of the properties under test are about the wire: that `BodyPublishers.ofInputStream`
@@ -488,26 +611,32 @@ curl -X PUT -T /tmp/big.bin -H 'Content-Type: application/octet-stream' \
 curl -o /tmp/big.out http://localhost:8080/objects/big.bin && cmp /tmp/big.bin /tmp/big.out
 ```
 
-Measured 2026-09-28: **2 GiB up in 8.65 s, down in 5.68 s, byte-identical, RSS 23 MiB per
-process, zero OOM events.** A stray interceptor, an `InputStreamResource` mistake, or any
-accumulating `byte[]` fails here and nowhere else — no unit test can catch it.
+Measured 2026-09-28: **2 GiB up in 12.2 s, down in 4.2 s, byte-identical, RSS 23 MiB per process,
+zero OOM events**, with 228 KB of metadata on disk. A stray interceptor, an `InputStreamResource`
+mistake, or any accumulating `byte[]` fails here and nowhere else — no unit test can catch it.
+RocksDB's off-heap footprint does not move the resident set, because the metadata is tiny relative
+to the data.
 
-The all-zeros fixture also collapses 512 chunks to a single blob with refcount 512, which
-`DELETE` reclaims — dedup and occurrence counting at a scale the unit tests do not reach.
+The all-zeros fixture also collapses 512 chunks to a single blob with refcount 512, which survives
+a restart and is reclaimed by `DELETE` — dedup and occurrence counting at a scale the unit tests do
+not reach.
 
 ---
 
-## 10. Configuration reference
+## 12. Configuration reference
 
 ### chunk-service
 
 | Property | Default | Notes |
 |---|---|---|
 | `server.port` | `8081` | |
-| `deepstorage.storage.root` | `./data` | Holds `blobs/` and `tmp/` |
+| `deepstorage.storage.root` | `./data` | Holds `blobs/`, `tmp/` and `metadata/` |
+| `deepstorage.metadata.engine` | `rocksdb` | Or `memory`, which logs a warning because a restart then orphans every blob |
+| `deepstorage.metadata.directory` | `<root>/metadata` | So a node's whole state lives under one root |
+| `deepstorage.metadata.sync-writes` | `true` | fsync each metadata write before acknowledging it |
 | `deepstorage.storage.chunk-size` | `4MB` | Spring `DataSize`, binary units. Changing it does not rewrite existing objects — each records its own chunk list, so old objects keep reading correctly |
-| `server.tomcat.max-swallow-size` | `-1` | §8 |
-| `server.tomcat.threads.max` | `32` | §8 |
+| `server.tomcat.max-swallow-size` | `-1` | §10 |
+| `server.tomcat.threads.max` | `32` | §10 |
 
 ### data-service
 
@@ -515,7 +644,7 @@ The all-zeros fixture also collapses 512 chunks to a single blob with refcount 5
 |---|---|---|
 | `server.port` | `8080` | |
 | `deepstorage.chunk-service.base-url` | `http://localhost:8081` | Trailing slash trimmed |
-| `deepstorage.chunk-service.connect-timeout` | `5s` | TCP connect only — **no read timeout by design** (§8) |
+| `deepstorage.chunk-service.connect-timeout` | `5s` | TCP connect only — **no read timeout by design** (§10) |
 | `server.tomcat.max-swallow-size` | `-1` | |
 
 Boot 4 note: HTTP client properties are `spring.http.clients.*` (**plural**); the Boot 3.5
@@ -523,16 +652,23 @@ singular `spring.http.client.*` no longer exists. Not used here — the client i
 
 ---
 
-## 11. Operational notes
+## 13. Operational notes
 
-- **Run exactly one chunk-service instance.** Metadata and blobs are process-local; a second
-  replica serves a disjoint view of storage. data-service scales freely.
-- **Restart loses all metadata** and leaves every blob on disk orphaned. Until persistence
-  lands, treat a restart as a reset and clear the storage root.
+- **Run exactly one chunk-service instance.** Now enforced rather than merely documented: RocksDB
+  holds an exclusive lock on its directory, so a second instance on the same storage root exits at
+  startup with a message naming the cause. data-service scales freely.
+- **Restart is safe.** Objects and reference counts are recovered; the log line on startup reports
+  how many of each. `scripts/durability.sh` is the check.
+- **Back up `blobs/` and `metadata/` together, and be aware they are not snapshot-consistent
+  unless writes are quiesced.** Metadata referencing a blob that a backup missed is unreadable;
+  a blob with no metadata is merely wasted space.
 - **Capacity:** each object costs one metadata entry plus one refcount entry per distinct chunk.
   Disk is `unique chunks × chunk-size`, so dedup gain rises with duplicate content.
 - **Sizing memory:** `threads.max × chunk-size` for upload buffers, plus metadata. The 2 GiB
   proof shows steady state is ~23 MiB RSS.
 - **Reclaiming space** happens synchronously on overwrite and delete. There is no background GC,
-  so a leaked blob (logged at ERROR when `unlinkOrphans` fails) stays until manually removed —
-  a sweep comparing `blobs/` against the KV is future work, and needs persistence first.
+  so a blob leaked by a crash between its write and its commit — or by `unlinkOrphans` failing,
+  which is logged at ERROR — stays until removed by hand. A sweep comparing `blobs/` against the
+  KV is now feasible, since the KV survives a restart, and is the next item after batching retains.
+- **Metadata size** is roughly 32 bytes per chunk plus a small per-object header, so ~8 KB per
+  GiB of stored data at the 4 MiB chunk size. The 2 GiB proof measured 228 KB.

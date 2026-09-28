@@ -1,6 +1,6 @@
 # DeepStorage — High Level Design
 
-**Status:** Milestone 1 implemented and verified · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-09-28
+**Status:** Milestone 1 implemented and verified; metadata persistence added · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-09-28
 
 ---
 
@@ -27,8 +27,14 @@ request path.
 
 ### Explicit non-goals for Milestone 1
 
-Authentication, multipart/resumable upload, range reads, replication, cross-region durability,
-and a persistent metadata store. Each is deferred deliberately, not overlooked; §8 places them.
+Authentication, multipart/resumable upload, range reads, replication, and cross-region durability.
+Each is deferred deliberately, not overlooked; §8 places them.
+
+### Added since: persistent metadata
+
+Metadata now lives in an embedded RocksDB instance rather than process-local maps, so it survives
+a restart. This closes roadmap item 1 and removes the limit that made a restart orphan every blob
+on disk. It does **not** make the storage tier horizontally scalable — §8 explains why.
 
 ---
 
@@ -41,7 +47,7 @@ flowchart LR
         D["data-service :8080<br/>public API, stateless"]
         K["chunk-service :8081<br/>storage engine"]
         FS[("Filesystem<br/>content-addressed blobs")]
-        KV[("Metadata KV<br/>in-memory, M1")]
+        KV[("RocksDB<br/>objects + chunk refcounts")]
     end
     C -->|"HTTP/1.1<br/>PUT / GET / HEAD / DELETE"| D
     D -->|"HTTP/1.1<br/>streamed body"| K
@@ -79,7 +85,7 @@ behind an interface:
 |---|---|---|
 | `Chunker` | `FixedSizeChunker` | Split a stream into 4 MiB chunks |
 | `BlobStore` | `FileSystemBlobStore` | Store/retrieve/unlink chunks by content hash |
-| `MetadataStore` | `InMemoryMetadataStore` | Object metadata + chunk reference counts |
+| `MetadataStore` | `RocksDbMetadataStore` (default), `InMemoryMetadataStore` | Object metadata + chunk reference counts |
 
 `ObjectStorageService` orchestrates them. It owns the ordering rules in §6, which is where the
 system's correctness actually lives.
@@ -121,6 +127,13 @@ Two keyspaces:
 - `objects`: `key → ObjectMetadata`, ordered so a prefix listing is a range scan.
 - `chunkRefs`: `hash → int`, where the count is **occurrences across committed objects plus
   in-flight pins**. Zero means unreachable, so the blob can be unlinked.
+
+In RocksDB these are two column families. Keys are UTF-8, so RocksDB's bytewise comparator gives
+exactly code-point order, matching the in-memory store's ordering for every key in the Basic
+Multilingual Plane. Values use an explicit versioned binary format rather than JSON: this is a
+durable format, and delegating it to a JSON mapper would tie bytes already on disk to that
+mapper's conventions. It is also half the size, since chunk hashes dominate and 32 raw bytes beat
+64 hex characters.
 
 `chunkHashes` is ordered and may contain the same hash more than once — 12 MiB of zeros is three
 references to one blob. Every occurrence counts separately (§6.2).
@@ -175,7 +188,7 @@ zero. Idempotent in effect: a second delete is a 404.
 
 ## 6. The three decisions that carry correctness
 
-Each has a named regression test; §3, §5 and §6 of the [LLD](LLD.md) have the mechanics.
+Each has a named regression test; §3, §5&ndash;§6 and §8 of the [LLD](LLD.md) have the mechanics.
 
 ### 6.1 Chunk boundaries come from byte offsets, never from `read()`
 
@@ -210,10 +223,17 @@ decrement-per-distinct leaks blobs forever; the reverse deletes live data.
 ### 6.3 One critical section per mutation, no I/O inside it
 
 Object metadata and reference counts must change together or a reader sees a chunk list pointing
-at unpinned blobs. A single `ReentrantReadWriteLock` guards both maps; the critical sections are
-pure map arithmetic. The store **returns** the hashes that reached zero rather than unlinking
-them, which keeps file I/O outside the lock and leaves the KV store a pure data structure — the
-seam a RocksDB `WriteBatch` will occupy.
+at unpinned blobs. A single `ReentrantReadWriteLock` guards both keyspaces; the critical sections
+are pure arithmetic. The store **returns** the hashes that reached zero rather than unlinking
+them, which keeps blob I/O outside the lock and leaves the KV store a pure data structure.
+
+With RocksDB that seam is now occupied: each mutation applies as one `WriteBatch` spanning both
+column families. The lock is still needed and is not redundant with it — adjusting a reference
+count is a read-modify-write, which a bare `WriteBatch` does not make atomic, so two threads could
+both read 1 and both write 2. `TransactionDB` with `getForUpdate` would also solve that, but
+in-process locking is sufficient *and* complete here because RocksDB is embedded and therefore
+single-process by construction. The lock provides isolation; the batch provides atomic durable
+application. Both, for different properties.
 
 ---
 
@@ -227,7 +247,8 @@ seam a RocksDB `WriteBatch` will occupy.
 | **SHA-256 for addressing** | Collision resistance is the integrity guarantee; hardware-accelerated on all target CPUs |
 | **4 MiB fixed chunks** | Large enough that per-chunk overhead is negligible, small enough that one buffer per request thread is affordable |
 | **Filesystem blobs, two-level fan-out** | `blobs/ab/cd/<hex>` keeps directory sizes workable; a flat directory of 10⁵+ entries degrades lookup |
-| **In-memory KV for M1** | Fastest route to a verifiable loop, behind an interface RocksDB can replace |
+| **Embedded RocksDB for metadata** | An ordered LSM store with atomic multi-key batches and no server to operate. Ordered iteration is what makes prefix listing a range scan; `WriteBatch` is what makes a commit atomic across both keyspaces |
+| **Versioned binary value format** | The on-disk format must outlive library upgrades, and halving hash storage matters when hashes dominate the payload |
 | **Maven multi-module reactor** | Two independently runnable services plus a shared module, in one repo, with build-time dependency direction |
 
 ---
@@ -237,36 +258,52 @@ seam a RocksDB `WriteBatch` will occupy.
 ### Current scaling envelope
 
 - **data-service scales horizontally** — stateless, no coordination.
-- **chunk-service must run as a single instance.** The metadata map and the blob directory are
-  process-local, so a second replica would serve a disjoint view of storage. This is the single
-  most important operational constraint in M1.
+- **chunk-service must run as a single instance.** RocksDB is embedded and takes an exclusive lock
+  on its directory, so this is now *enforced*: a second instance on the same storage root fails to
+  start rather than serving a disjoint view. It remains the most important operational constraint.
 - **Memory is flat in object size.** One 4 MiB buffer per in-flight upload thread, so worst-case
-  upload buffers are `threads.max × chunk-size` — 128 MiB at the configured 32 threads.
+  upload buffers are `threads.max × chunk-size` — 128 MiB at the configured 32 threads. RocksDB's
+  off-heap use does not change the picture: metadata for a 2 GiB object is 228 KB.
 
-Measured: 2 GiB uploaded and downloaded byte-identically with both JVMs capped at `-Xmx256m`
-and `-XX:+ExitOnOutOfMemoryError`; 8.65 s up, 5.68 s down, resident set 23 MiB per process, zero
-OOM events. That measurement is the actual proof that nothing in the path buffers.
+Measured: 2 GiB uploaded and downloaded byte-identically with both JVMs capped at `-Xmx256m` and
+`-XX:+ExitOnOutOfMemoryError`; 12.2 s up, 4.2 s down, resident set 23 MiB per process, zero OOM
+events. That measurement is the actual proof that nothing in the path buffers.
+
+**Durability has a measured price.** fsyncing each metadata write costs ~8 ms, and because ingest
+retains every chunk as its own durable write, a large upload pays one fsync per chunk — which is
+the whole of the 8.7 s → 12.2 s difference in the 2 GiB case. Batching an upload's retains into
+its commit would make it one fsync per object; it is listed in the roadmap rather than done,
+because the pins must stay visible to concurrent operations even before they are durable.
 
 ### Known limits
 
 | Limit | Consequence | Resolution |
 |---|---|---|
-| Metadata in memory | Lost on restart; every blob becomes orphaned | Persistent `MetadataStore` |
-| chunk-service single-instance | No storage-tier horizontal scale | Shared/sharded metadata + blob placement |
-| No parent-directory fsync | A crash right after a blob's atomic rename can lose the directory entry | Fix with metadata durability, not before |
+| chunk-service single-instance | No storage-tier horizontal scale; enforced by RocksDB's directory lock | Networked metadata service, or key-space sharding |
+| One fsync per chunk on ingest | Large uploads pay for durability linearly in chunk count | Batch an upload's retains into its commit |
+| No orphan sweep | A crash between writing a blob and committing its object leaves an unreferenced blob | A pass comparing `blobs/` against the KV — now feasible, since the KV persists |
+| No parent-directory fsync | A crash right after a blob's atomic rename can lose the directory entry | Java exposes no portable primitive; needs a JNI or external call |
 | Fixed-size chunking | Inserting bytes near the start re-chunks the rest | Content-defined chunking behind `Chunker` |
 | No auth | Anyone reachable can read and write | Gateway auth at data-service |
 | Container path normalisation | Tomcat rejects `//` and `%2F`, resolves `.`/`..`, so `PUT /objects/a/../b` stores key `b` | Documented; send canonical keys |
 
 ### Roadmap
 
-1. **Persistence** — `RocksDbMetadataStore` behind the existing interface, with object metadata
-   and refcount updates in one `WriteBatch`. Removes both the restart and single-instance limits.
-2. **Range reads** — nearly free with fixed chunks: `chunkIndex = offset / chunkSize`.
-3. **Content-defined chunking** — a rolling-hash `Chunker` so edits only re-chunk locally.
-4. **Multipart upload** — required for very large objects over unreliable links.
-5. **Replication and erasure coding** — real durability, once placement is no longer one disk.
-6. **S3-compatible surface** — bucket/key routing so existing tooling can point at it.
+1. ~~**Persistence**~~ — **done.** `RocksDbMetadataStore` behind the existing interface, each
+   mutation one `WriteBatch` across both column families. Removed the restart limit; the
+   single-instance limit remains, because an embedded store cannot be shared between processes.
+2. **Batch ingest retains** — one fsync per object instead of per chunk. Needs the pins to stay
+   visible to concurrent operations before they are durable, so it is a design change, not a
+   config change.
+3. **Orphan sweep** — compare `blobs/` against the KV and reclaim what nothing references. Only
+   meaningful now that the KV survives a restart.
+4. **Range reads** — nearly free with fixed chunks: `chunkIndex = offset / chunkSize`.
+5. **Content-defined chunking** — a rolling-hash `Chunker` so edits only re-chunk locally.
+6. **Multipart upload** — required for very large objects over unreliable links.
+7. **Shared metadata tier** — the real fix for single-instance: a networked metadata service or
+   key-space sharding, which is also the precondition for replication.
+8. **Replication and erasure coding** — real durability, once placement is no longer one disk.
+9. **S3-compatible surface** — bucket/key routing so existing tooling can point at it.
 
 ---
 
@@ -274,11 +311,15 @@ OOM events. That measurement is the actual proof that nothing in the path buffer
 
 | Layer | Coverage |
 |---|---|
-| Unit (89 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; refcount invariants incl. the overwrite case and a 16-thread concurrency invariant check |
+| Unit (150 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery |
 | Slice (14) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding |
 | Integration (11) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json |
 | End-to-end (42 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling |
+| Durability (13 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive; a second instance refuses the same root |
 | Load/memory | 2 GiB round trip under a 256 MiB heap |
 
-**124 automated tests plus 42 end-to-end checks, all passing.** See [LLD](LLD.md) §9 for the
+**185 automated tests plus 55 script checks, all passing.** See [LLD](LLD.md) §11 for the
 test-by-test breakdown.
+
+The contract suite is the strongest evidence that adding persistence changed nothing observable:
+all 29 behaviours are asserted of the in-memory and RocksDB stores alike.

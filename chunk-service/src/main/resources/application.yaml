@@ -22,6 +22,17 @@ deepstorage:
   storage:
     root: ./data
     chunk-size: 4MB
+  metadata:
+    # rocksdb (persistent, the default) or memory (lost on restart, for throwaway runs only).
+    engine: rocksdb
+    # Defaults to <storage root>/metadata, so a node's whole state lives under one root.
+    # directory: ./data/metadata
+    #
+    # fsync each metadata write before acknowledging it. On, because a 201 must not be able to
+    # outlive the metadata it reports: the blob is already fsynced before its rename, so with
+    # this the whole write path is durable before the response is sent. Turning it off trades
+    # that for throughput and lets a machine crash lose recently acknowledged objects.
+    sync-writes: true
 
 logging:
   level:
