@@ -1,0 +1,284 @@
+# DeepStorage — High Level Design
+
+**Status:** Milestone 1 implemented and verified · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-09-28
+
+---
+
+## 1. Purpose
+
+DeepStorage is a key–value object store: clients `PUT` an opaque byte stream under a key and
+`GET` the identical bytes back. Internally an object is never stored as one file. It is split
+into fixed-size **chunks**, each chunk is stored once under the hash of its own content, and the
+object itself becomes metadata plus an ordered list of chunk hashes.
+
+That indirection buys three things:
+
+| Property | Mechanism |
+|---|---|
+| **Deduplication** | Identical chunks collapse to one blob, within and across objects |
+| **Bounded memory** | Work happens one chunk at a time, so object size is bounded by disk, not RAM |
+| **Integrity** | A blob's address *is* its hash, so a corrupt blob is detectable by construction |
+
+### Goals for Milestone 1
+
+A closed, verifiable loop — upload, download, metadata, listing, deletion with space
+reclamation — built on interfaces that let the storage engine be replaced without touching the
+request path.
+
+### Explicit non-goals for Milestone 1
+
+Authentication, multipart/resumable upload, range reads, replication, cross-region durability,
+and a persistent metadata store. Each is deferred deliberately, not overlooked; §8 places them.
+
+---
+
+## 2. System context
+
+```mermaid
+flowchart LR
+    C["Client<br/>curl, SDK, service"]
+    subgraph DS["DeepStorage"]
+        D["data-service :8080<br/>public API, stateless"]
+        K["chunk-service :8081<br/>storage engine"]
+        FS[("Filesystem<br/>content-addressed blobs")]
+        KV[("Metadata KV<br/>in-memory, M1")]
+    end
+    C -->|"HTTP/1.1<br/>PUT / GET / HEAD / DELETE"| D
+    D -->|"HTTP/1.1<br/>streamed body"| K
+    K --> FS
+    K --> KV
+```
+
+Two processes, one hop between them. The boundary is deliberate: it forces a wire contract
+between the API and the storage engine from day one, so the engine can later be scaled,
+replaced, or sharded without the API being rewritten around it.
+
+---
+
+## 3. Components
+
+### 3.1 data-service (`:8080`)
+
+The public API, and **nothing else**. It holds no state and never touches disk.
+
+- Validates and normalises the object key.
+- Streams the request body straight through to chunk-service without buffering it.
+- Streams the response body back, copying `Content-Type`, `Content-Length`, `ETag`,
+  `Last-Modified`.
+- Projects internal metadata down to the public shape, so chunk hashes never leak.
+- Forwards storage errors verbatim, so a 404 means the same thing at the edge as inside.
+
+Because it is stateless, it scales horizontally without coordination.
+
+### 3.2 chunk-service (`:8081`)
+
+The storage engine, and the only process that touches disk. Owns three collaborators, each
+behind an interface:
+
+| Interface | M1 implementation | Responsibility |
+|---|---|---|
+| `Chunker` | `FixedSizeChunker` | Split a stream into 4 MiB chunks |
+| `BlobStore` | `FileSystemBlobStore` | Store/retrieve/unlink chunks by content hash |
+| `MetadataStore` | `InMemoryMetadataStore` | Object metadata + chunk reference counts |
+
+`ObjectStorageService` orchestrates them. It owns the ordering rules in §6, which is where the
+system's correctness actually lives.
+
+### 3.3 common
+
+The wire DTOs (`ObjectMetadata`, `ObjectSummary`, `ListObjectsResponse`) and key validation
+(`ObjectKeys`), shared by both services. Spring-free: plain records and pure functions.
+
+Sharing DTOs across a service boundary is an acknowledged coupling. It buys type safety now; the
+day the contract needs to version independently, each service takes its own copy.
+
+---
+
+## 4. Data model
+
+An object is metadata; the bytes live in blobs.
+
+```mermaid
+erDiagram
+    OBJECT ||--o{ CHUNK_REF : "ordered list"
+    CHUNK_REF }o--|| BLOB : "addresses"
+    OBJECT {
+        string key PK
+        long   size
+        string etag "SHA-256 of whole object"
+        string contentType
+        instant createdAt
+        list   chunkHashes "ordered, may repeat"
+    }
+    BLOB {
+        string hash PK "SHA-256, 64 hex chars"
+        int    refCount "occurrences + in-flight pins"
+    }
+```
+
+Two keyspaces:
+
+- `objects`: `key → ObjectMetadata`, ordered so a prefix listing is a range scan.
+- `chunkRefs`: `hash → int`, where the count is **occurrences across committed objects plus
+  in-flight pins**. Zero means unreachable, so the blob can be unlinked.
+
+`chunkHashes` is ordered and may contain the same hash more than once — 12 MiB of zeros is three
+references to one blob. Every occurrence counts separately (§6.2).
+
+---
+
+## 5. Request flows
+
+### 5.1 Upload
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant D as data-service
+    participant K as chunk-service
+    participant M as MetadataStore
+    participant B as BlobStore
+
+    C->>D: PUT /objects/docs/report.bin
+    D->>D: normalise key, reject form encodings
+    D->>K: PUT /internal/objects?key=… (body streamed)
+    loop per 4 MiB chunk
+        K->>K: hash chunk, update object digest
+        K->>M: retain(hash)
+        K->>B: put(hash, bytes)
+    end
+    K->>M: commit(metadata)
+    M-->>K: hashes orphaned by the replaced version
+    K->>B: unlink those blobs
+    K-->>D: 201 + ObjectMetadata
+    D-->>C: 201 + ObjectSummary
+```
+
+The body is never collected into an array at any point in that path.
+
+### 5.2 Download
+
+`data-service` proxies a single `GET`. chunk-service pins the object's chunk list, sets
+`Content-Length` from metadata *before* the first byte, and streams the blobs in order. The pin
+is released when the response completes.
+
+Pinning matters: a download opens blobs lazily, so without it a concurrent `DELETE` could unlink
+chunk 7 after `Content-Length` had already been sent — a failure the client would see as a
+truncated body on an otherwise successful response.
+
+### 5.3 Delete
+
+Remove the metadata entry, drop one reference per chunk occurrence, unlink whatever reached
+zero. Idempotent in effect: a second delete is a 404.
+
+---
+
+## 6. The three decisions that carry correctness
+
+Each has a named regression test; §3, §5 and §6 of the [LLD](LLD.md) have the mechanics.
+
+### 6.1 Chunk boundaries come from byte offsets, never from `read()`
+
+`InputStream.read(buf, 0, n)` may legally return fewer than `n` bytes while the stream is still
+open, and over HTTP it routinely does — Tomcat tends to return one transfer chunk per call.
+Sizing chunks by whatever `read` returned would make boundaries a function of network
+packetisation, so **the same content uploaded twice would produce different hashes and dedup
+would silently stop working**. `readNBytes` blocks until the buffer is full or EOF, so a short
+return means EOF and boundaries depend only on offset.
+
+Verified end to end: the same bytes sent with `Content-Length` and with chunked
+transfer-encoding produce an identical ETag and add zero new blobs.
+
+### 6.2 Chunks are pinned *before* their blobs are written, counted per occurrence
+
+> `rc[h]` = occurrences of `h` across committed objects + occurrences held by in-flight
+> operations. `rc[h] == 0` ⟺ nothing can reach the blob.
+
+Retain-before-write closes two holes that a commit-time increment leaves open:
+
+- **Overwrite would destroy live data.** `[A,B,C]` → `[A,B,D]` under "release old, then retain
+  new" drives `rc[A]` and `rc[B]` through zero, so blobs A and B are unlinked *while the
+  just-committed object still references them*. Retaining first makes them go 1→2→1, never
+  touching zero.
+- **A write/GC race.** Between "blob written" and "an object references it", the count would be
+  zero, so a concurrent delete could sweep it.
+
+Counting **occurrences** rather than distinct hashes is what makes a repeated chunk correct with
+no special case. Asymmetry is the bug to avoid: increment-per-occurrence with
+decrement-per-distinct leaks blobs forever; the reverse deletes live data.
+
+### 6.3 One critical section per mutation, no I/O inside it
+
+Object metadata and reference counts must change together or a reader sees a chunk list pointing
+at unpinned blobs. A single `ReentrantReadWriteLock` guards both maps; the critical sections are
+pure map arithmetic. The store **returns** the hashes that reached zero rather than unlinking
+them, which keeps file I/O outside the lock and leaves the KV store a pure data structure — the
+seam a RocksDB `WriteBatch` will occupy.
+
+---
+
+## 7. Technology choices
+
+| Choice | Rationale |
+|---|---|
+| **Java 25 + Spring Boot 4.1.1** | 4.1.1 is current GA and documents compatibility through Java 26 |
+| **Spring MVC on Tomcat** (not WebFlux) | The work is blocking file I/O. WebFlux would add Reactor and force bridging a blocking `ServletInputStream` into a `Flux<DataBuffer>` for no gain. Undertow is not Servlet 6.1 compatible |
+| **`RestClient` over `JdkClientHttpRequestFactory`** | `JdkClientHttpRequest` is a *streaming* request. Pinned explicitly rather than left to classpath detection, and built by hand so no read timeout can be injected — a read timeout is a deadline for the *response*, which would silently cap upload duration |
+| **SHA-256 for addressing** | Collision resistance is the integrity guarantee; hardware-accelerated on all target CPUs |
+| **4 MiB fixed chunks** | Large enough that per-chunk overhead is negligible, small enough that one buffer per request thread is affordable |
+| **Filesystem blobs, two-level fan-out** | `blobs/ab/cd/<hex>` keeps directory sizes workable; a flat directory of 10⁵+ entries degrades lookup |
+| **In-memory KV for M1** | Fastest route to a verifiable loop, behind an interface RocksDB can replace |
+| **Maven multi-module reactor** | Two independently runnable services plus a shared module, in one repo, with build-time dependency direction |
+
+---
+
+## 8. Scalability, reliability, and what is deliberately missing
+
+### Current scaling envelope
+
+- **data-service scales horizontally** — stateless, no coordination.
+- **chunk-service must run as a single instance.** The metadata map and the blob directory are
+  process-local, so a second replica would serve a disjoint view of storage. This is the single
+  most important operational constraint in M1.
+- **Memory is flat in object size.** One 4 MiB buffer per in-flight upload thread, so worst-case
+  upload buffers are `threads.max × chunk-size` — 128 MiB at the configured 32 threads.
+
+Measured: 2 GiB uploaded and downloaded byte-identically with both JVMs capped at `-Xmx256m`
+and `-XX:+ExitOnOutOfMemoryError`; 8.65 s up, 5.68 s down, resident set 23 MiB per process, zero
+OOM events. That measurement is the actual proof that nothing in the path buffers.
+
+### Known limits
+
+| Limit | Consequence | Resolution |
+|---|---|---|
+| Metadata in memory | Lost on restart; every blob becomes orphaned | Persistent `MetadataStore` |
+| chunk-service single-instance | No storage-tier horizontal scale | Shared/sharded metadata + blob placement |
+| No parent-directory fsync | A crash right after a blob's atomic rename can lose the directory entry | Fix with metadata durability, not before |
+| Fixed-size chunking | Inserting bytes near the start re-chunks the rest | Content-defined chunking behind `Chunker` |
+| No auth | Anyone reachable can read and write | Gateway auth at data-service |
+| Container path normalisation | Tomcat rejects `//` and `%2F`, resolves `.`/`..`, so `PUT /objects/a/../b` stores key `b` | Documented; send canonical keys |
+
+### Roadmap
+
+1. **Persistence** — `RocksDbMetadataStore` behind the existing interface, with object metadata
+   and refcount updates in one `WriteBatch`. Removes both the restart and single-instance limits.
+2. **Range reads** — nearly free with fixed chunks: `chunkIndex = offset / chunkSize`.
+3. **Content-defined chunking** — a rolling-hash `Chunker` so edits only re-chunk locally.
+4. **Multipart upload** — required for very large objects over unreliable links.
+5. **Replication and erasure coding** — real durability, once placement is no longer one disk.
+6. **S3-compatible surface** — bucket/key routing so existing tooling can point at it.
+
+---
+
+## 9. Verification summary
+
+| Layer | Coverage |
+|---|---|
+| Unit (89 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; refcount invariants incl. the overwrite case and a 16-thread concurrency invariant check |
+| Slice (14) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding |
+| Integration (11) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json |
+| End-to-end (42 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling |
+| Load/memory | 2 GiB round trip under a 256 MiB heap |
+
+**124 automated tests plus 42 end-to-end checks, all passing.** See [LLD](LLD.md) §9 for the
+test-by-test breakdown.

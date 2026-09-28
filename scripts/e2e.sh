@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+#
+# End-to-end verification of the two-service loop against running services.
+#
+#   scripts/e2e.sh [data-service-url] [storage-root]
+#
+# Starts nothing: bring both services up first (see README). Exits non-zero on the first
+# failed check, so it is usable as a gate.
+set -uo pipefail
+
+EDGE="${1:-http://localhost:8080}"
+ROOT="${2:-/tmp/ds-e2e}"
+W="$(mktemp -d)"
+trap 'rm -rf "$W"' EXIT
+
+pass=0; fail=0
+ok()   { printf '  \033[32mok\033[0m   %s\n' "$1"; pass=$((pass+1)); }
+bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
+check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected '$3', got '$2')"; fi; }
+section(){ printf '\n\033[1m%s\033[0m\n' "$1"; }
+
+# Counting blobs on disk is what makes dedup and reclamation observable; it needs the storage
+# root, so these checks are skipped when running against a remote deployment.
+have_root=0; [ -d "$ROOT" ] && have_root=1
+blobs() { [ "$have_root" = 1 ] && find "$ROOT/blobs" -type f 2>/dev/null | wc -l | tr -d ' ' || echo -1; }
+checkblobs(){ [ "$have_root" = 1 ] && check "$1" "$(blobs)" "$2" || printf '  skip %s (no storage root)\n' "$1"; }
+
+code() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
+# Header lookup, case-insensitive and CR-stripped. Deliberately not awk with IGNORECASE:
+# that is a GNU extension, and BSD awk ignores it silently rather than erroring.
+hdr()    { tr -d '\r' < "$1" | grep -i "^$2:" | tail -1 | sed 's/^[^:]*:[[:space:]]*//'; }
+status() { tr -d '\r' < "$1" | awk 'NR==1{print $2}'; }
+# -T streams from disk, so the body is never held in the client's memory either.
+upload() { curl -sS -X PUT -T "$2" -H 'Content-Type: application/octet-stream' -H 'Expect:' \
+             -o /dev/null -w '%{http_code}' "$EDGE/objects/$1"; }
+digest() { shasum -a 256 "$1" | awk '{print $1}'; }
+
+section "fixtures"
+dd if=/dev/urandom of="$W/in.bin" bs=1m count=10 status=none && printf 'x' >> "$W/in.bin"
+dd if=/dev/zero    of="$W/zeros.bin" bs=1m count=12 status=none
+cp "$W/in.bin" "$W/in2.bin" && printf 'yy' >> "$W/in2.bin"
+: > "$W/empty.bin"
+echo "  10 MiB + 1 byte, 12 MiB of zeros, and an empty file"
+
+section "upload, download, byte-for-byte"
+check "PUT returns 201" "$(upload docs/report.bin "$W/in.bin")" 201
+checkblobs "10 MiB + 1 byte is 3 chunks at 4 MiB" 3
+curl -sS -D "$W/get.h" -o "$W/out.bin" "$EDGE/objects/docs/report.bin"
+check "GET body is byte-identical"       "$(digest "$W/out.bin")" "$(digest "$W/in.bin")"
+check "GET declares Content-Length"      "$(hdr "$W/get.h" content-length)" "$(wc -c < "$W/in.bin" | tr -d ' ')"
+check "ETag is the whole-object digest"  "$(hdr "$W/get.h" etag | tr -d '\"')" "sha256:$(digest "$W/in.bin")"
+
+section "HEAD"
+curl -sS -I -o "$W/head.h" -w '' "$EDGE/objects/docs/report.bin"
+check "HEAD is 200"                 "$(status "$W/head.h")" 200
+check "HEAD reports the full size"  "$(hdr "$W/head.h" content-length)" "$(wc -c < "$W/in.bin" | tr -d ' ')"
+check "HEAD sends no body"          "$(curl -sS -o "$W/head.body" -w '%{size_download}' -I "$EDGE/objects/docs/report.bin")" 0
+
+section "deterministic chunking and dedup"
+# Chunked transfer-encoding: the server sees a body of unknown length, framed by the transport.
+# Boundaries must still come from byte offsets, or these two uploads would not dedup.
+curl -sS -X PUT -H 'Transfer-Encoding: chunked' -H 'Content-Type: application/octet-stream' \
+     -H 'Expect:' --data-binary @"$W/in.bin" -o /dev/null "$EDGE/objects/docs/report-chunked.bin"
+checkblobs "a chunked upload of the same bytes adds no blobs" 3
+check "PUT of identical content under a new key" "$(upload copies/again.bin "$W/in.bin")" 201
+checkblobs "dedup across keys adds no blobs" 3
+
+before=$(blobs)
+check "PUT 12 MiB of zeros" "$(upload zeros.bin "$W/zeros.bin")" 201
+[ "$have_root" = 1 ] && check "3 identical chunks store exactly 1 blob" "$(( $(blobs) - before ))" 1
+
+section "empty object"
+check "PUT empty is 201" "$(upload empty.txt "$W/empty.bin")" 201
+curl -sS -D "$W/empty.h" -o "$W/empty.out" "$EDGE/objects/empty.txt"
+check "GET empty is 200, not 404"  "$(status "$W/empty.h")" 200
+check "GET empty declares length 0" "$(hdr "$W/empty.h" content-length)" 0
+check "GET empty body is 0 bytes"   "$(wc -c < "$W/empty.out" | tr -d ' ')" 0
+
+section "overwrite keeps shared chunks"
+check "PUT overwriting with a changed tail" "$(upload docs/report.bin "$W/in2.bin")" 201
+curl -sS -o "$W/out2.bin" "$EDGE/objects/docs/report.bin"
+check "the overwritten object reads back as the new content" "$(digest "$W/out2.bin")" "$(digest "$W/in2.bin")"
+curl -sS -o "$W/out3.bin" "$EDGE/objects/copies/again.bin"
+check "an object sharing those chunks is untouched" "$(digest "$W/out3.bin")" "$(digest "$W/in.bin")"
+
+section "listing"
+check "prefix listing finds the key"     "$(curl -sS "$EDGE/objects?prefix=docs/&limit=10" | grep -c 'docs/report.bin')" 1
+check "prefix does not leak sideways"    "$(curl -sS "$EDGE/objects?prefix=docs/&limit=10" | grep -c 'copies/')" 0
+check "listings hide chunk hashes"       "$(curl -sS "$EDGE/objects?limit=50" | grep -c 'chunkHashes')" 0
+check "limit reports truncation"         "$(curl -sS "$EDGE/objects?limit=1" | grep -c '"truncated":true')" 1
+
+section "errors"
+check "GET of a missing key is 404"          "$(code "$EDGE/objects/missing.bin")" 404
+check "404 is problem+json"                  "$(curl -sS -o /dev/null -w '%{content_type}' "$EDGE/objects/missing.bin")" "application/problem+json"
+check "DELETE of a missing key is 404"        "$(code -X DELETE "$EDGE/objects/missing.bin")" 404
+check "a form-encoded upload is refused"     "$(code -X PUT -d 'a=b' "$EDGE/objects/form.bin")" 415
+check "a trailing-slash key is refused"      "$(code -X PUT --data-binary x -H 'Content-Type: application/octet-stream' "$EDGE/objects/trailing/")" 400
+
+section "servlet-container URI handling"
+# Asserted against a real server because the container normalises the path before any
+# application code runs, and MockMvc does not reproduce Tomcat's rules.
+check "Tomcat rejects an empty path segment"     "$(code -X PUT --data-binary x -H 'Content-Type: application/octet-stream' "$EDGE/objects/a//b")" 400
+check "Tomcat rejects a percent-encoded slash"   "$(code -X PUT --data-binary x -H 'Content-Type: application/octet-stream' "$EDGE/objects/a%2Fb")" 400
+# Tomcat resolves dot segments away, so this stores key 'dots/b' rather than being refused.
+check "a dot segment is normalised, not stored"  "$(code -X PUT --data-binary x -H 'Content-Type: application/octet-stream' "$EDGE/objects/dots/a/../b")" 201
+check "the normalised key is what landed"        "$(curl -sS "$EDGE/objects?prefix=dots/&limit=10" | grep -c '"key":"dots/b"')" 1
+
+section "delete reclaims every blob"
+for k in docs/report.bin docs/report-chunked.bin copies/again.bin zeros.bin empty.txt dots/b; do
+  check "DELETE $k" "$(code -X DELETE "$EDGE/objects/$k")" 204
+done
+checkblobs "every blob is reclaimed once the last reference goes" 0
+check "a second DELETE is 404" "$(code -X DELETE "$EDGE/objects/docs/report.bin")" 404
+[ "$have_root" = 1 ] && check "no staging files are left behind" "$(find "$ROOT/tmp" -type f 2>/dev/null | wc -l | tr -d ' ')" 0
+
+printf '\n\033[1m%d passed, %d failed\033[0m\n' "$pass" "$fail"
+[ "$fail" -eq 0 ] || exit 1

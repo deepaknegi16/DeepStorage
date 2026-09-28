@@ -1,0 +1,160 @@
+# DeepStorage
+
+Chunked object storage on Spring Boot. An upload is split into fixed-size chunks, each stored
+once under the hash of its content; an object is metadata plus an ordered list of chunk hashes.
+
+Milestone 1 is a working closed loop: upload an object, read the identical bytes back, inspect
+its metadata, list by prefix, delete it and have unreferenced chunks reclaimed.
+
+## Services
+
+| Module | Port | Responsibility |
+|---|---|---|
+| `data-service` | 8080 | Public API. Validates, streams the body through, forwards errors. Stateless. |
+| `chunk-service` | 8081 | Chunking, blob storage, and the metadata KV. The only process that touches disk. |
+| `common` | — | The wire DTOs and key validation both share. |
+
+```
+        PUT /objects/{key}              PUT /internal/objects?key=
+client ──────────────────► data-service ──────────────────────► chunk-service
+        GET /objects/{key}    (:8080)                              (:8081)
+                                                                     │
+                                          Chunker ── BlobStore ── MetadataStore
+                                        (4 MiB fixed)  (./data)   (in-memory KV)
+```
+
+Neither process ever holds a whole object in memory. A 2 GiB upload flows
+client → data-service → chunk-service → disk as a stream; see *Verifying* below for the test
+that proves it.
+
+## Running
+
+Requires JDK 25. Maven comes from the wrapper.
+
+```bash
+./mvnw package
+
+# terminal 1
+java -jar chunk-service/target/chunk-service-*.jar --deepstorage.storage.root=/tmp/ds
+
+# terminal 2
+java -jar data-service/target/data-service-*.jar
+```
+
+## API
+
+| Method | Path | Notes |
+|---|---|---|
+| `PUT` | `/objects/{key}` | Raw body. `201` + `ObjectSummary`. Overwrites. |
+| `GET` | `/objects/{key}` | Bytes, with `Content-Type`, `Content-Length`, `ETag` |
+| `HEAD` | `/objects/{key}` | Headers only |
+| `DELETE` | `/objects/{key}` | `204`, or `404` if absent |
+| `GET` | `/objects?prefix=&limit=` | `ListObjectsResponse` |
+
+Keys may contain `/`. The `ETag` is the SHA-256 of the whole object, as `"sha256:<hex>"`.
+Errors are RFC 9457 problem documents, forwarded from storage unchanged.
+
+```bash
+# Upload with -T (streams from disk). Never use curl -d: that sends a form encoding, which
+# Tomcat parses into request parameters, leaving the handler an empty body. The API rejects
+# form content types with 415 rather than silently storing nothing.
+curl -X PUT -T report.bin -H 'Content-Type: application/octet-stream' \
+     http://localhost:8080/objects/docs/report.bin
+
+curl -o out.bin http://localhost:8080/objects/docs/report.bin
+curl -I         http://localhost:8080/objects/docs/report.bin
+curl            'http://localhost:8080/objects?prefix=docs/'
+curl -X DELETE  http://localhost:8080/objects/docs/report.bin
+```
+
+## Configuration
+
+| Property | Default | |
+|---|---|---|
+| `deepstorage.storage.root` | `./data` | chunk-service: holds `blobs/` and `tmp/` |
+| `deepstorage.storage.chunk-size` | `4MB` | chunk-service. Changing it does not rewrite existing objects |
+| `deepstorage.chunk-service.base-url` | `http://localhost:8081` | data-service |
+| `server.tomcat.threads.max` | `32` (chunk-service) | One chunk-size buffer per in-flight upload thread, so worst-case upload buffers are `threads.max × chunk-size` |
+
+## Verifying
+
+```bash
+./mvnw verify                      # unit, slice, and integration tests
+scripts/e2e.sh                     # 42 checks against two running services
+```
+
+`scripts/e2e.sh` covers the round trip, deterministic chunking, dedup, empty objects,
+overwrite, listing, error shapes, container URI handling, and blob reclamation. It counts blob
+files on disk, so pass the storage root if it is not `/tmp/ds-e2e`:
+`scripts/e2e.sh http://localhost:8080 /tmp/ds`.
+
+**The streaming proof.** Run both services with a heap far smaller than the object and push
+2 GiB through them. Anything that buffers the body — a stray `RestClient` interceptor, an
+`InputStreamResource` mistake, a `byte[]` that accumulates — fails here and nowhere else.
+
+```bash
+java -Xmx256m -XX:+ExitOnOutOfMemoryError -jar chunk-service/target/chunk-service-*.jar \
+     --deepstorage.storage.root=/tmp/ds-mem &
+java -Xmx256m -XX:+ExitOnOutOfMemoryError -jar data-service/target/data-service-*.jar &
+
+dd if=/dev/zero of=/tmp/big.bin bs=1m count=2048
+curl -X PUT -T /tmp/big.bin -H 'Content-Type: application/octet-stream' \
+     http://localhost:8080/objects/big.bin
+curl -o /tmp/big.out http://localhost:8080/objects/big.bin
+cmp /tmp/big.bin /tmp/big.out
+```
+
+Last measured: 2 GiB up in 10.2 s and back in 2.2 s, byte-identical, with resident set sizes of
+122 MiB (chunk-service) and 155 MiB (data-service) against 256 MiB heaps. The all-zeros fixture
+also collapses to a single blob with 512 references, which delete reclaims.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/HLD.md](docs/HLD.md) | System context, components, data model, request flows, technology rationale, scaling envelope, roadmap |
+| [docs/LLD.md](docs/LLD.md) | Interface contracts, algorithms, concurrency and locking, failure matrix, streaming transport details, test strategy, configuration and operational notes |
+
+## Design notes
+
+Three decisions carry most of the correctness, and each has a regression test named after it.
+
+**The chunker uses `readNBytes`, not `read`.** `read` may return fewer bytes than requested
+while the stream is still open, and over HTTP it routinely does. Sizing chunks by whatever
+`read` returned would make boundaries depend on network packetisation, so the same content
+uploaded twice would hash differently and dedup would silently stop working. `readNBytes`
+blocks until the buffer is full or EOF, so boundaries depend only on byte offset.
+
+**Chunks are pinned before their blobs are written, counted per occurrence.** A reference count
+is the number of chunk-list occurrences across committed objects plus the number held by
+in-flight operations, so zero means nothing can reach the blob. Retaining before writing is
+what makes an overwrite safe: `[A,B,C]` → `[A,B,D]` re-retains A and B before releasing the old
+list, so they go 1→2→1 and never touch zero. Releasing the old list first would unlink blobs the
+new object needs. Counting occurrences rather than distinct hashes is what makes a repeated
+chunk correct — 12 MiB of zeros is three references to one blob.
+
+**One lock per mutation, no I/O inside it.** Object metadata and reference counts change
+together, so a single `ReentrantReadWriteLock` guards both maps and the store returns the hashes
+that reached zero instead of unlinking them itself. That keeps file I/O out of the critical
+section and leaves the KV store a pure data structure — the seam a RocksDB `WriteBatch` will
+occupy.
+
+Reads pin too: a download opens blobs lazily, so without a pin a concurrent delete could unlink
+chunk 7 after `Content-Length` had already been sent.
+
+## Known limits
+
+- **Metadata is in memory and lost on restart**, which also means **chunk-service must run as a
+  single instance** — a second replica would serve a disjoint view of storage. data-service
+  scales freely. Both limits are fixed by the same work: a persistent, shared `MetadataStore`.
+  After a restart every blob on disk is orphaned and unreferenced.
+- No authentication, no multipart upload, no range reads, no replication.
+- Fixed-size chunking means inserting bytes near the start of an object re-chunks the rest.
+  `Chunker` is the seam for content-defined chunking.
+- The servlet container normalises the request path before any application code runs, and its
+  rules are the ones that apply: Tomcat rejects `//` and `%2F` in a path with 400, and resolves
+  `.` and `..` segments away, so `PUT /objects/a/../b` stores key `b`. Send canonical keys. Key
+  validation still rejects empty keys, empty and dot segments, control characters, and keys over
+  1024 UTF-8 bytes — it is what guards the internal hop, where the key is a query parameter.
+- A crash immediately after a blob's atomic rename can lose the directory entry: Java has no
+  portable parent-directory fsync. Worth fixing alongside metadata durability, not before.

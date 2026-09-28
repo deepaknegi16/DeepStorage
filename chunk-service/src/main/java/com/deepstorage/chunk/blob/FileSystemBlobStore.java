@@ -1,0 +1,118 @@
+package com.deepstorage.chunk.blob;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.UUID;
+
+/**
+ * Stores each chunk as one file at {@code <root>/blobs/ab/cd/<hex>}.
+ *
+ * <p>The two-level fan-out keeps directory sizes workable: a flat directory of hundreds of
+ * thousands of entries degrades listing and lookup on most filesystems.
+ *
+ * <p>Writes stage into {@code <root>/tmp} and land with an atomic rename, so a reader never
+ * observes a partially-written blob and a crash mid-write leaves a stray temp file rather than
+ * a corrupt blob addressed by a hash that does not match its content.
+ *
+ * <p>Known durability gap for this milestone: the blob file itself is fsynced before the
+ * rename, but Java has no portable way to fsync the <em>parent directory</em>, so on some
+ * filesystems a crash immediately after the rename can lose the directory entry while the
+ * metadata KV still references the hash. Acceptable while metadata is itself in memory and
+ * lost on restart; both need fixing together.
+ */
+public final class FileSystemBlobStore implements BlobStore {
+
+    private static final Logger log = LoggerFactory.getLogger(FileSystemBlobStore.class);
+
+    private static final int HASH_HEX_LENGTH = 64;   // SHA-256
+
+    private final Path blobsDir;
+    private final Path tmpDir;
+
+    public FileSystemBlobStore(Path root) throws IOException {
+        this.blobsDir = root.resolve("blobs");
+        // Deliberately under the same root: ATOMIC_MOVE only works within one filesystem, and
+        // the system temp directory is frequently a different one.
+        this.tmpDir = root.resolve("tmp");
+        Files.createDirectories(blobsDir);
+        Files.createDirectories(tmpDir);
+        log.info("Blob store ready at {}", root.toAbsolutePath());
+    }
+
+    @Override
+    public void put(String hash, byte[] buf, int off, int len) throws IOException {
+        Path target = pathFor(hash);
+        Path tmp = tmpDir.resolve(hash + "." + UUID.randomUUID() + ".tmp");
+        try {
+            try (FileChannel ch = FileChannel.open(tmp,
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                ch.write(java.nio.ByteBuffer.wrap(buf, off, len));
+                ch.force(true);
+            }
+            Files.createDirectories(target.getParent());
+            // REPLACE_EXISTING makes a concurrent write of the same hash harmless: both writers
+            // produced byte-identical content, so whichever rename lands last is still correct.
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            // Only reached with the temp file still present if the write or the move threw.
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    @Override
+    public boolean exists(String hash) {
+        return Files.exists(pathFor(hash));
+    }
+
+    @Override
+    public InputStream openRead(String hash) throws IOException {
+        return Files.newInputStream(pathFor(hash), StandardOpenOption.READ);
+    }
+
+    @Override
+    public boolean deleteIfExists(String hash) throws IOException {
+        return Files.deleteIfExists(pathFor(hash));
+    }
+
+    /** Visible for tests: where a given hash lives on disk. */
+    public Path pathFor(String hash) {
+        validate(hash);
+        return blobsDir.resolve(hash.substring(0, 2))
+                .resolve(hash.substring(2, 4))
+                .resolve(hash);
+    }
+
+    public Path blobsDir() {
+        return blobsDir;
+    }
+
+    public Path tmpDir() {
+        return tmpDir;
+    }
+
+    /**
+     * Hashes are produced internally, so this should never fire. It exists so that a future
+     * caller that forwards an externally supplied hash cannot turn {@code resolve} into a
+     * path-traversal primitive.
+     */
+    private static void validate(String hash) {
+        if (hash == null || hash.length() != HASH_HEX_LENGTH) {
+            throw new IllegalArgumentException("blob hash must be " + HASH_HEX_LENGTH + " hex chars: " + hash);
+        }
+        for (int i = 0; i < hash.length(); i++) {
+            char c = hash.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!hex) {
+                throw new IllegalArgumentException("blob hash must be lowercase hex: " + hash);
+            }
+        }
+    }
+}

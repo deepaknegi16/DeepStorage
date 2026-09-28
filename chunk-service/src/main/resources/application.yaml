@@ -1,0 +1,28 @@
+spring:
+  application:
+    name: chunk-service
+  mvc:
+    problemdetails:
+      enabled: true
+
+server:
+  port: 8081
+  tomcat:
+    # Unlimited. maxSwallowSize caps how much of an unread request body Tomcat discards before
+    # closing the connection; at the default 2 MiB, rejecting a large upload would reset the
+    # connection instead of returning the error response we actually produced.
+    max-swallow-size: -1
+    threads:
+      # The chunker allocates one buffer of deepstorage.storage.chunk-size per in-flight upload
+      # thread, so worst-case upload buffers are threads.max * chunk-size. At 32 x 4 MiB that is
+      # 128 MiB; the Tomcat default of 200 threads would be 800 MiB.
+      max: 32
+
+deepstorage:
+  storage:
+    root: ./data
+    chunk-size: 4MB
+
+logging:
+  level:
+    com.deepstorage: INFO

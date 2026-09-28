@@ -1,0 +1,434 @@
+package com.deepstorage.chunk.metadata;
+
+import com.deepstorage.chunk.metadata.MetadataStore.DeleteResult;
+import com.deepstorage.chunk.metadata.MetadataStore.ListPage;
+import com.deepstorage.common.api.ObjectMetadata;
+import com.deepstorage.common.api.ObjectSummary;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class InMemoryMetadataStoreTest {
+
+    private InMemoryMetadataStore store;
+
+    @BeforeEach
+    void setUp() {
+        store = new InMemoryMetadataStore();
+    }
+
+    /** Mirrors ingest: retain every chunk (once per occurrence), then commit. */
+    private List<String> ingest(String key, String... chunks) {
+        for (String chunk : chunks) {
+            store.retain(chunk);
+        }
+        return store.commit(metadata(key, chunks));
+    }
+
+    private static ObjectMetadata metadata(String key, String... chunks) {
+        List<String> hashes = List.of(chunks);
+        return new ObjectMetadata(key, hashes.size() * 1024L, "etag-" + key,
+                "application/octet-stream", Instant.parse("2026-01-01T00:00:00Z"), hashes);
+    }
+
+    @Nested
+    @DisplayName("reference counting")
+    class ReferenceCounting {
+
+        @Test
+        @DisplayName("a chunk is orphaned only when its last reference goes")
+        void orphanedOnlyOnTheLastRelease() {
+            store.retain("A");
+            store.retain("A");
+            store.retain("A");
+            assertEquals(3, store.refCount("A"));
+
+            assertEquals(List.of(), store.release(List.of("A")));
+            assertEquals(List.of(), store.release(List.of("A")));
+            assertEquals(List.of("A"), store.release(List.of("A")));
+
+            assertEquals(0, store.refCount("A"));
+        }
+
+        @Test
+        @DisplayName("a hash that reaches zero leaves no entry behind")
+        void zeroCountsAreEvicted() {
+            store.retain("A");
+            store.release(List.of("A"));
+
+            assertEquals(Map.of(), store.refCounts(),
+                    "zero-valued entries would grow the map without bound");
+        }
+
+        @Test
+        @DisplayName("releasing per occurrence: [A,A,A] in one call drops three references")
+        void releasesOncePerOccurrence() {
+            store.retain("A");
+            store.retain("A");
+            store.retain("A");
+
+            assertEquals(List.of("A"), store.release(List.of("A", "A", "A")));
+            assertEquals(0, store.refCount("A"));
+        }
+
+        @Test
+        @DisplayName("a repeated chunk in one object is orphaned exactly once on delete")
+        void repeatedChunkInOneObject() {
+            ingest("zeros.bin", "Z", "Z", "Z");
+            assertEquals(3, store.refCount("Z"));
+
+            DeleteResult result = store.delete("zeros.bin").orElseThrow();
+
+            assertEquals(List.of("Z"), result.orphans(), "one blob, so one unlink");
+            assertEquals(0, store.refCount("Z"));
+        }
+
+        @Test
+        @DisplayName("an unbalanced release fails loudly rather than drifting")
+        void releaseOfUnreferencedChunkThrows() {
+            assertThrows(IllegalStateException.class, () -> store.release(List.of("A")));
+
+            store.retain("A");
+            store.release(List.of("A"));
+            assertThrows(IllegalStateException.class, () -> store.release(List.of("A")));
+        }
+
+        @Test
+        @DisplayName("releasing an empty list is a no-op")
+        void releasingNothingIsFine() {
+            assertEquals(List.of(), store.release(List.of()));
+        }
+    }
+
+    @Nested
+    @DisplayName("commit")
+    class Commit {
+
+        @Test
+        @DisplayName("a first commit orphans nothing")
+        void firstCommitOrphansNothing() {
+            assertEquals(List.of(), ingest("a.bin", "A", "B"));
+
+            assertEquals(1, store.refCount("A"));
+            assertEquals(1, store.refCount("B"));
+        }
+
+        /**
+         * The regression test for releasing the previous chunk list before retaining the new one:
+         * that ordering drives the shared chunks through zero and reports them as reclaimable
+         * while the just-committed object still points at them.
+         */
+        @Test
+        @DisplayName("overwrite [A,B,C] -> [A,B,D] orphans only C; A and B are never reported")
+        void overwriteKeepsSharedChunks() {
+            ingest("report.bin", "A", "B", "C");
+
+            List<String> orphans = ingest("report.bin", "A", "B", "D");
+
+            assertEquals(List.of("C"), orphans);
+            assertEquals(1, store.refCount("A"), "A is still referenced by the new version");
+            assertEquals(1, store.refCount("B"), "B is still referenced by the new version");
+            assertEquals(1, store.refCount("D"));
+            assertEquals(0, store.refCount("C"));
+            assertEquals(List.of("A", "B", "D"), store.get("report.bin").orElseThrow().chunkHashes());
+        }
+
+        @Test
+        @DisplayName("overwriting with identical content orphans nothing")
+        void overwriteWithSameContentOrphansNothing() {
+            ingest("report.bin", "A", "B");
+
+            assertEquals(List.of(), ingest("report.bin", "A", "B"));
+
+            assertEquals(1, store.refCount("A"));
+            assertEquals(1, store.refCount("B"));
+        }
+
+        @Test
+        @DisplayName("overwriting with entirely new content orphans the whole old list")
+        void overwriteWithDisjointContent() {
+            ingest("report.bin", "A", "B");
+
+            assertEquals(List.of("A", "B"), ingest("report.bin", "C"));
+            assertEquals(Map.of("C", 1), store.refCounts());
+        }
+
+        @Test
+        @DisplayName("an object with no chunks is a first-class case")
+        void commitsEmptyObject() {
+            assertEquals(List.of(), ingest("empty.txt"));
+
+            assertEquals(List.of(), store.get("empty.txt").orElseThrow().chunkHashes());
+            assertEquals(Map.of(), store.refCounts(), "an empty object must not pin anything");
+        }
+
+        @Test
+        @DisplayName("overwriting a non-empty object with an empty one orphans everything")
+        void overwriteWithEmptyObject() {
+            ingest("report.bin", "A", "B");
+
+            assertEquals(List.of("A", "B"), ingest("report.bin"));
+            assertEquals(Map.of(), store.refCounts());
+        }
+
+        @Test
+        @DisplayName("chunks shared between two objects survive deleting either one")
+        void chunksSharedAcrossObjects() {
+            ingest("one.bin", "A", "B");
+            ingest("two.bin", "A", "B");
+            assertEquals(2, store.refCount("A"));
+
+            assertEquals(List.of(), store.delete("one.bin").orElseThrow().orphans());
+            assertEquals(1, store.refCount("A"));
+
+            assertEquals(List.of("A", "B"), store.delete("two.bin").orElseThrow().orphans());
+            assertEquals(Map.of(), store.refCounts());
+        }
+    }
+
+    @Nested
+    @DisplayName("getAndRetain")
+    class GetAndRetain {
+
+        @Test
+        @DisplayName("pins every chunk in the list so a concurrent delete cannot unlink them")
+        void pinsTheChunkList() {
+            ingest("report.bin", "A", "B");
+
+            ObjectMetadata pinned = store.getAndRetain("report.bin").orElseThrow();
+            assertEquals(2, store.refCount("A"));
+
+            // A delete while the read is in flight must not orphan anything.
+            assertEquals(List.of(), store.delete("report.bin").orElseThrow().orphans());
+            assertEquals(1, store.refCount("A"));
+
+            // The reader's release is what finally frees them.
+            assertEquals(List.of("A", "B"), store.release(pinned.chunkHashes()));
+            assertEquals(Map.of(), store.refCounts());
+        }
+
+        @Test
+        @DisplayName("pins a repeated chunk once per occurrence")
+        void pinsRepeatedChunkPerOccurrence() {
+            ingest("zeros.bin", "Z", "Z");
+
+            store.getAndRetain("zeros.bin").orElseThrow();
+
+            assertEquals(4, store.refCount("Z"));
+        }
+
+        @Test
+        @DisplayName("a missing key pins nothing")
+        void missingKeyPinsNothing() {
+            assertEquals(Optional.empty(), store.getAndRetain("nope.bin"));
+            assertEquals(Map.of(), store.refCounts());
+        }
+
+        @Test
+        @DisplayName("plain get does not pin")
+        void plainGetDoesNotPin() {
+            ingest("report.bin", "A");
+
+            store.get("report.bin").orElseThrow();
+
+            assertEquals(1, store.refCount("A"));
+        }
+    }
+
+    @Nested
+    @DisplayName("delete")
+    class Delete {
+
+        @Test
+        @DisplayName("reports the removed metadata and is empty the second time")
+        void deleteIsIdempotentlyDetectable() {
+            ingest("report.bin", "A");
+
+            DeleteResult result = store.delete("report.bin").orElseThrow();
+            assertEquals("report.bin", result.removed().key());
+            assertEquals(List.of("A"), result.orphans());
+
+            assertEquals(Optional.empty(), store.delete("report.bin"));
+            assertEquals(0, store.objectCount());
+        }
+
+        @Test
+        @DisplayName("deleting a missing key changes nothing")
+        void deleteOfMissingKey() {
+            assertEquals(Optional.empty(), store.delete("nope.bin"));
+        }
+    }
+
+    @Nested
+    @DisplayName("list")
+    class Listing {
+
+        @BeforeEach
+        void seed() {
+            ingest("docs/a.bin", "A");
+            ingest("docs/b.bin", "B");
+            ingest("docs2/c.bin", "C");
+            ingest("images/d.bin", "D");
+        }
+
+        private List<String> keys(ListPage page) {
+            return page.objects().stream().map(ObjectSummary::key).toList();
+        }
+
+        @Test
+        @DisplayName("returns keys in sorted order")
+        void sortedOrder() {
+            assertEquals(List.of("docs/a.bin", "docs/b.bin", "docs2/c.bin", "images/d.bin"),
+                    keys(store.list("", 100)));
+        }
+
+        @Test
+        @DisplayName("an empty prefix lists everything")
+        void emptyPrefixListsAll() {
+            assertFalse(store.list("", 100).truncated());
+            assertEquals(4, store.list("", 100).objects().size());
+        }
+
+        @Test
+        @DisplayName("a prefix does not leak into a longer sibling prefix")
+        void prefixIsExact() {
+            assertEquals(List.of("docs/a.bin", "docs/b.bin"), keys(store.list("docs/", 100)));
+            assertEquals(List.of("docs/a.bin", "docs/b.bin", "docs2/c.bin"), keys(store.list("docs", 100)));
+        }
+
+        @Test
+        @DisplayName("a key that is a prefix of another is listed alongside it")
+        void keyThatPrefixesAnotherKey() {
+            ingest("docs/a", "E");
+
+            // Both match "docs/a"; "docs/b.bin" does not, and the ordered scan stops at it.
+            assertEquals(List.of("docs/a", "docs/a.bin"), keys(store.list("docs/a", 100)));
+            assertEquals(List.of("docs/a", "docs/a.bin", "docs/b.bin"), keys(store.list("docs/", 100)));
+        }
+
+        @Test
+        @DisplayName("limit truncates and says so")
+        void limitTruncates() {
+            ListPage page = store.list("", 2);
+
+            assertEquals(List.of("docs/a.bin", "docs/b.bin"), keys(page));
+            assertTrue(page.truncated());
+        }
+
+        @Test
+        @DisplayName("a limit exactly equal to the match count is not truncated")
+        void exactLimitIsNotTruncated() {
+            ListPage page = store.list("docs/", 2);
+
+            assertEquals(2, page.objects().size());
+            assertFalse(page.truncated());
+        }
+
+        @Test
+        @DisplayName("a non-matching prefix returns an empty, untruncated page")
+        void noMatches() {
+            assertEquals(new ListPage(List.of(), false), store.list("zzz", 100));
+        }
+
+        @Test
+        @DisplayName("a non-positive limit returns nothing rather than everything")
+        void nonPositiveLimit() {
+            assertEquals(new ListPage(List.of(), false), store.list("", 0));
+            assertEquals(new ListPage(List.of(), false), store.list("", -1));
+        }
+
+        @Test
+        @DisplayName("listings carry the public projection, without chunk hashes")
+        void listingIsThePublicProjection() {
+            ObjectSummary summary = store.list("docs/a.bin", 1).objects().getFirst();
+
+            assertEquals("docs/a.bin", summary.key());
+            assertEquals("etag-docs/a.bin", summary.etag());
+            assertEquals("\"sha256:etag-docs/a.bin\"", summary.etagHeader());
+        }
+    }
+
+    @Nested
+    @DisplayName("concurrency")
+    class Concurrency {
+
+        /**
+         * Hammers the store from many threads over a small shared chunk pool, then checks the
+         * invariant directly: every reference count must equal the number of chunk-list
+         * occurrences across the objects that survived. Any asymmetry between retain and release
+         * shows up here as a count that is too high (a leaked blob) or too low (a blob that would
+         * have been unlinked while still referenced).
+         */
+        @Test
+        @DisplayName("reference counts match surviving occurrences after concurrent mutation")
+        void invariantHoldsUnderConcurrentMutation() throws Exception {
+            int threads = 16;
+            int opsPerThread = 400;
+            List<String> pool = List.of("A", "B", "C", "D", "E");
+
+            CountDownLatch start = new CountDownLatch(1);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            List<Thread> workers = new ArrayList<>();
+
+            for (int t = 0; t < threads; t++) {
+                int id = t;
+                workers.add(Thread.ofPlatform().start(() -> {
+                    Random rnd = new Random(id);
+                    try {
+                        start.await();
+                        for (int i = 0; i < opsPerThread; i++) {
+                            String key = "key-" + rnd.nextInt(threads);
+                            switch (rnd.nextInt(3)) {
+                                case 0 -> {
+                                    // Ingest: retain each chunk, then commit — the real ordering.
+                                    List<String> chunks = new ArrayList<>();
+                                    for (int c = 0; c < 1 + rnd.nextInt(4); c++) {
+                                        chunks.add(pool.get(rnd.nextInt(pool.size())));
+                                    }
+                                    chunks.forEach(store::retain);
+                                    store.commit(metadata(key, chunks.toArray(String[]::new)));
+                                }
+                                case 1 -> store.delete(key);
+                                default -> store.getAndRetain(key)
+                                        .ifPresent(md -> store.release(md.chunkHashes()));
+                            }
+                        }
+                    } catch (Throwable e) {
+                        failure.compareAndSet(null, e);
+                    }
+                }));
+            }
+
+            start.countDown();
+            for (Thread w : workers) {
+                w.join();
+            }
+            assertNull(failure.get(), () -> "worker failed: " + failure.get());
+
+            Map<String, Integer> expected = new HashMap<>();
+            for (int i = 0; i < threads; i++) {
+                store.get("key-" + i).ifPresent(md ->
+                        md.chunkHashes().forEach(h -> expected.merge(h, 1, Integer::sum)));
+            }
+            assertEquals(expected, store.refCounts(),
+                    "rc[h] must equal the surviving chunk-list occurrences of h once nothing is in flight");
+        }
+    }
+}

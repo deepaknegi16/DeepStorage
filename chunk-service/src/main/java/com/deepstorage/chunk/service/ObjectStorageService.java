@@ -1,0 +1,206 @@
+package com.deepstorage.chunk.service;
+
+import com.deepstorage.chunk.blob.BlobStore;
+import com.deepstorage.chunk.chunk.Chunker;
+import com.deepstorage.chunk.metadata.MetadataStore;
+import com.deepstorage.common.api.ObjectMetadata;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Ties chunking, blob storage, and the metadata KV into the object operations.
+ *
+ * <p>The ordering here is the point of the class. Every mutating path follows the same shape:
+ * pin chunks first, do blob I/O second, commit metadata third, and unlink orphaned blobs last,
+ * outside any lock. See {@link MetadataStore} for why that order and not another.
+ */
+@Service
+public class ObjectStorageService {
+
+    private static final Logger log = LoggerFactory.getLogger(ObjectStorageService.class);
+
+    public static final String DEFAULT_CONTENT_TYPE = "application/octet-stream";
+
+    private final Chunker chunker;
+    private final BlobStore blobs;
+    private final MetadataStore metadata;
+    private final Clock clock;
+
+    public ObjectStorageService(Chunker chunker, BlobStore blobs, MetadataStore metadata, Clock clock) {
+        this.chunker = chunker;
+        this.blobs = blobs;
+        this.metadata = metadata;
+        this.clock = clock;
+    }
+
+    /**
+     * Chunks {@code in}, stores the chunks, and commits the object's metadata.
+     *
+     * <p>Overwrites the key if it already exists; chunks the two versions share are kept and the
+     * rest are unlinked.
+     *
+     * <p>On any failure every chunk pinned so far is released and the blobs that become
+     * unreferenced are unlinked, so a failed upload leaves the store exactly as it was. The pins
+     * are what make that safe: until they are dropped, no concurrent operation can reclaim a blob
+     * this upload wrote.
+     */
+    public ObjectMetadata ingest(String key, String contentType, InputStream in) throws IOException {
+        // Both digests are locals. A shared MessageDigest field would be mutated by every
+        // concurrent upload at once and produce hashes belonging to no object in particular.
+        MessageDigest objectDigest = newSha256();
+        MessageDigest chunkDigest = newSha256();
+        HexFormat hex = HexFormat.of();
+
+        List<String> retained = new ArrayList<>();
+        boolean committed = false;
+        try {
+            long size = chunker.chunk(in, (buf, off, len) -> {
+                objectDigest.update(buf, off, len);
+                // digest() resets the instance, so the next chunk starts clean.
+                chunkDigest.update(buf, off, len);
+                String hash = hex.formatHex(chunkDigest.digest());
+
+                metadata.retain(hash);      // pin before the blob exists, never after
+                retained.add(hash);
+                blobs.put(hash, buf, off, len);
+            });
+
+            ObjectMetadata stored = new ObjectMetadata(
+                    key,
+                    size,
+                    hex.formatHex(objectDigest.digest()),
+                    contentType == null || contentType.isBlank() ? DEFAULT_CONTENT_TYPE : contentType,
+                    Instant.now(clock),
+                    retained);
+
+            unlinkOrphans(metadata.commit(stored));
+            committed = true;
+            log.debug("Stored {} ({} bytes, {} chunks)", key, size, retained.size());
+            return stored;
+        } finally {
+            if (!committed) {
+                unwind(key, retained);
+            }
+        }
+    }
+
+    /**
+     * Opens {@code key} for reading, pinning its chunks for the lifetime of the handle.
+     *
+     * @return empty if the key does not exist
+     */
+    public Optional<ObjectReadHandle> open(String key) {
+        return metadata.getAndRetain(key).map(PinnedRead::new);
+    }
+
+    /** Metadata only, for HEAD. Pins nothing, because no blob is opened. */
+    public Optional<ObjectMetadata> head(String key) {
+        return metadata.get(key);
+    }
+
+    public MetadataStore.ListPage list(String prefix, int limit) {
+        return metadata.list(prefix, limit);
+    }
+
+    /** @return false if the key did not exist */
+    public boolean delete(String key) {
+        Optional<MetadataStore.DeleteResult> result = metadata.delete(key);
+        result.ifPresent(deleted -> {
+            unlinkOrphans(deleted.orphans());
+            log.debug("Deleted {} ({} blobs reclaimed)", key, deleted.orphans().size());
+        });
+        return result.isPresent();
+    }
+
+    /**
+     * Releases the pins taken by a failed upload and unlinks whatever that orphans.
+     *
+     * <p>Swallows its own failures deliberately: this runs from a {@code finally} while an
+     * exception is already propagating, and letting a second one escape would replace the
+     * original cause with a less useful one.
+     */
+    private void unwind(String key, List<String> retained) {
+        try {
+            unlinkOrphans(metadata.release(retained));
+        } catch (RuntimeException e) {
+            log.error("Failed to unwind the aborted upload of {}; {} chunks may be leaked",
+                    key, retained.size(), e);
+        }
+    }
+
+    /**
+     * Unlinks blobs that no longer have a reference.
+     *
+     * <p>A failure here leaks disk space but corrupts nothing: the metadata store has already
+     * forgotten the chunk, so no object can reach it. Worth logging, not worth failing an
+     * otherwise successful request over.
+     */
+    private void unlinkOrphans(List<String> orphans) {
+        for (String hash : orphans) {
+            try {
+                blobs.deleteIfExists(hash);
+            } catch (IOException e) {
+                log.error("Failed to unlink orphaned blob {}; the space is leaked", hash, e);
+            }
+        }
+    }
+
+    private static MessageDigest newSha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is required by every Java platform", e);
+        }
+    }
+
+    /** A read whose chunks stay pinned until it is closed. */
+    private final class PinnedRead implements ObjectReadHandle {
+
+        private final ObjectMetadata metadataSnapshot;
+        private boolean closed;
+
+        private PinnedRead(ObjectMetadata metadataSnapshot) {
+            this.metadataSnapshot = metadataSnapshot;
+        }
+
+        @Override
+        public ObjectMetadata metadata() {
+            return metadataSnapshot;
+        }
+
+        @Override
+        public void writeTo(OutputStream out) throws IOException {
+            for (String hash : metadataSnapshot.chunkHashes()) {
+                try (InputStream chunk = blobs.openRead(hash)) {
+                    chunk.transferTo(out);
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            if (closed) {
+                return;   // idempotent: a double release would corrupt the reference counts
+            }
+            closed = true;
+            try {
+                unlinkOrphans(metadata.release(metadataSnapshot.chunkHashes()));
+            } catch (RuntimeException e) {
+                log.error("Failed to release the read pins for {}", metadataSnapshot.key(), e);
+            }
+        }
+    }
+}

@@ -1,0 +1,105 @@
+package com.deepstorage.chunk.metadata;
+
+import com.deepstorage.common.api.ObjectMetadata;
+import com.deepstorage.common.api.ObjectSummary;
+
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * The metadata key-value store: object metadata plus chunk reference counts.
+ *
+ * <h2>Why these two live behind one interface</h2>
+ * They must change together. Installing an object's metadata and adjusting the reference counts
+ * of its chunks is one transition; if another thread could observe it half-applied it would see
+ * either a chunk list pointing at blobs nobody has pinned, or reference counts for an object
+ * that does not exist. Keeping them in one interface makes that atomicity expressible, and lets
+ * a future RocksDB implementation satisfy it with a single {@code WriteBatch}.
+ *
+ * <h2>Reference counting: retain before you write</h2>
+ * The count for a hash is:
+ * <pre>
+ *   rc[h] = (occurrences of h across all committed objects' chunk lists)
+ *         + (occurrences retained by in-flight uploads and downloads)
+ * </pre>
+ * so {@code rc[h] == 0} means nothing references the blob, committed or in flight, and it is
+ * safe to unlink. Two consequences the implementation depends on:
+ *
+ * <p><strong>Occurrences, not distinct hashes.</strong> A chunk that repeats within one object
+ * (12 MiB of zeros is three occurrences of one hash) counts three times, and is released three
+ * times. Counting per occurrence in one direction and per distinct hash in the other is the bug
+ * to avoid: increment-by-occurrence with decrement-by-distinct leaks blobs forever, and the
+ * reverse deletes blobs that are still referenced.
+ *
+ * <p><strong>Retain first, then write the blob.</strong> Pinning a chunk before its blob exists
+ * closes two holes. An overwrite of {@code [A,B,C]} with {@code [A,B,D]} retains A and B again
+ * before releasing the old list, so their counts go 1&rarr;2&rarr;1 and never touch zero &mdash;
+ * whereas releasing the old list first would drive A and B to zero and unlink blobs the new
+ * object needs. And because the pin exists before the blob does, there is no window in which a
+ * concurrent delete can sweep a blob this upload is about to reference.
+ *
+ * <h2>Orphans are returned, not deleted</h2>
+ * Mutating methods return the hashes that reached zero and leave unlinking to the caller. That
+ * keeps this store a pure data structure with no knowledge of the blob store, and keeps file
+ * I/O out of the critical section.
+ */
+public interface MetadataStore {
+
+    /** @param truncated true when the listing stopped at {@code limit} and more keys match */
+    record ListPage(List<ObjectSummary> objects, boolean truncated) {
+        public ListPage {
+            objects = List.copyOf(objects);
+        }
+    }
+
+    /** @param orphans hashes that reached zero references and can now be unlinked */
+    record DeleteResult(ObjectMetadata removed, List<String> orphans) {
+        public DeleteResult {
+            orphans = List.copyOf(orphans);
+        }
+    }
+
+    /** Metadata without pinning anything. For HEAD and other paths that never open a blob. */
+    Optional<ObjectMetadata> get(String key);
+
+    /**
+     * Reads metadata and pins every chunk in its list, atomically.
+     *
+     * <p>Atomicity is the whole point: a plain {@code get} followed by a separate retain leaves
+     * a window in which a concurrent delete drops the last reference and the blobs are unlinked
+     * before the reader pins them, which surfaces as a read failure partway through a response
+     * whose {@code Content-Length} has already been sent.
+     *
+     * <p>The caller <strong>must</strong> pass the returned chunk list to
+     * {@link #release(List)} when finished, in a {@code finally}.
+     */
+    Optional<ObjectMetadata> getAndRetain(String key);
+
+    ListPage list(String prefix, int limit);
+
+    /** Pins one chunk. Used during ingest, once per chunk as it is discovered. */
+    void retain(String hash);
+
+    /**
+     * Drops one reference per element, so a list containing a hash twice releases it twice.
+     *
+     * @return hashes that reached zero references
+     * @throws IllegalStateException if a hash has no reference to drop, which means a retain and
+     *                               a release have gone out of balance somewhere
+     */
+    List<String> release(List<String> hashes);
+
+    /**
+     * Installs {@code metadata} under its key and releases the chunk list of the version it
+     * replaces, if any.
+     *
+     * <p>It does <em>not</em> release the new object's chunks: those retains, taken during
+     * ingest, become the committed references.
+     *
+     * @return hashes orphaned by the replaced version
+     */
+    List<String> commit(ObjectMetadata metadata);
+
+    /** @return empty if the key does not exist */
+    Optional<DeleteResult> delete(String key);
+}

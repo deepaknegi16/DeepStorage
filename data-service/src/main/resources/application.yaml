@@ -1,0 +1,27 @@
+spring:
+  application:
+    name: data-service
+  mvc:
+    problemdetails:
+      enabled: true
+
+server:
+  port: 8080
+  tomcat:
+    # See chunk-service's note: unlimited so an error response to a large upload is delivered
+    # rather than the connection being reset.
+    max-swallow-size: -1
+
+  # Left at the default (false). Compressing a streamed download would mean buffering it.
+  compression:
+    enabled: false
+
+deepstorage:
+  chunk-service:
+    base-url: http://localhost:8081
+    # No read timeout by design; see DeepStorageProperties.ChunkService.
+    connect-timeout: 5s
+
+logging:
+  level:
+    com.deepstorage: INFO
