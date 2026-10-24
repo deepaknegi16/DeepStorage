@@ -34,7 +34,24 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * <p>Two column families, mirroring the two keyspaces the interface describes:
  * <ul>
  *   <li>{@code objects}: UTF-8 key &rarr; {@link MetadataCodec} object record</li>
- *   <li>{@code chunk_refs}: raw 32-byte chunk hash &rarr; big-endian {@code i64} count</li>
+ *   <li>{@code chunk_refs}: raw 32-byte chunk hash &rarr; big-endian {@code i64} count of
+ *       <em>committed</em> occurrences</li>
+ * </ul>
+ *
+ * <h2>Pins are not persisted</h2>
+ * The in-flight half of each count &mdash; pins from uploads not yet committed and downloads
+ * still streaming &mdash; lives in a {@link PinTable} in memory. A chunk is orphaned only when
+ * its committed count <em>and</em> its pins are both zero, and both are consulted under the same
+ * lock, so a pin is visible to every other operation the moment it is taken even though it never
+ * reaches disk. Consequences:
+ * <ul>
+ *   <li>{@link #retain}, {@link #getAndRetain} and {@link #release} perform no writes, so ingest
+ *       costs <strong>one fsync per object</strong> (the commit) rather than one per chunk, and a
+ *       download costs none.</li>
+ *   <li>{@link #commit} turns the upload's pins into committed references inside the same
+ *       {@code WriteBatch} that installs the object.</li>
+ *   <li>A restart starts with no pins, which is correct: no request survives it. A crash
+ *       mid-upload therefore leaves no counts behind, only blob files an orphan sweep can find.</li>
  * </ul>
  *
  * <h2>What this fixes, and what it does not</h2>
@@ -85,6 +102,7 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
     }
 
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    private final PinTable pins = new PinTable();
 
     private final RocksDB db;
     private final ColumnFamilyHandle defaultCf;
@@ -153,19 +171,8 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
             if (found.isEmpty()) {
                 return Optional.empty();
             }
-            ObjectMetadata metadata = found.get();
-            // One batch, so the pins for the whole chunk list land together.
-            try (WriteBatch batch = new WriteBatch()) {
-                Map<String, Long> counts = currentCounts(metadata.chunkHashes());
-                for (String hash : metadata.chunkHashes()) {
-                    long next = counts.merge(hash, 1L, Long::sum);
-                    batch.put(chunkRefsCf, hashKey(hash), MetadataCodec.encodeRefCount(next));
-                }
-                write(batch);
-            } catch (RocksDBException e) {
-                throw new MetadataStoreException("Pinning the chunks of " + key + " failed", e);
-            }
-            return Optional.of(metadata);
+            pins.pinAll(found.get().chunkHashes());
+            return found;
         } finally {
             lock.writeLock().unlock();
         }
@@ -209,12 +216,10 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
 
     @Override
     public void retain(String hash) {
+        hashKey(hash);   // fail on a malformed hash now, not at commit after the blob is written
         lock.writeLock().lock();
-        try (WriteBatch batch = new WriteBatch()) {
-            batch.put(chunkRefsCf, hashKey(hash), MetadataCodec.encodeRefCount(readCount(hash) + 1));
-            write(batch);
-        } catch (RocksDBException e) {
-            throw new MetadataStoreException("Retaining chunk " + hash + " failed", e);
+        try {
+            pins.pin(hash);
         } finally {
             lock.writeLock().unlock();
         }
@@ -226,12 +231,18 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
             return List.of();
         }
         lock.writeLock().lock();
-        try (WriteBatch batch = new WriteBatch()) {
-            List<String> orphaned = releaseInto(batch, hashes);
-            write(batch);
-            return orphaned;
-        } catch (RocksDBException e) {
-            throw new MetadataStoreException("Releasing " + hashes.size() + " chunk reference(s) failed", e);
+        try {
+            List<String> unpinned = pins.unpinAll(hashes);
+            boolean done = false;
+            try {
+                List<String> orphaned = unpinned.stream().filter(hash -> readCount(hash) == 0).toList();
+                done = true;
+                return orphaned;
+            } finally {
+                if (!done) {
+                    pins.pinAll(hashes);   // a failed read must not drop pins without reporting orphans
+                }
+            }
         } finally {
             lock.writeLock().unlock();
         }
@@ -239,19 +250,37 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
 
     @Override
     public List<String> commit(ObjectMetadata metadata) {
+        List<String> incoming = metadata.chunkHashes();
         lock.writeLock().lock();
-        try (WriteBatch batch = new WriteBatch()) {
-            Optional<ObjectMetadata> previous = readObject(metadata.key());
-            batch.put(objectsCf, MetadataCodec.encodeKey(metadata.key()), MetadataCodec.encodeObject(metadata));
-            // The new object's chunks were retained during ingest and those retains become its
-            // committed references, so only the replaced version gives anything up.
-            List<String> orphaned = previous
-                    .map(old -> releaseInto(batch, old.chunkHashes()))
-                    .orElseGet(List::of);
-            write(batch);
-            return orphaned;
-        } catch (RocksDBException e) {
-            throw new MetadataStoreException("Committing " + metadata.key() + " failed", e);
+        try {
+            // The upload's pins become the new object's committed references. Dropped from the
+            // table up front (which also checks they are all held) and restored if the write
+            // fails; nobody can observe the gap, because the lock is held throughout.
+            pins.unpinAll(incoming);
+            boolean written = false;
+            try (WriteBatch batch = new WriteBatch()) {
+                Optional<ObjectMetadata> previous = readObject(metadata.key());
+                List<String> outgoing = previous.map(ObjectMetadata::chunkHashes).orElseGet(List::of);
+                Map<String, Long> counts = currentCounts(incoming, outgoing);
+
+                batch.put(objectsCf, MetadataCodec.encodeKey(metadata.key()), MetadataCodec.encodeObject(metadata));
+                // Increment before releasing the old version, so chunks the two versions share
+                // go 1 -> 2 -> 1 and are never reported as orphans.
+                for (String hash : incoming) {
+                    long next = counts.merge(hash, 1L, Long::sum);
+                    batch.put(chunkRefsCf, hashKey(hash), MetadataCodec.encodeRefCount(next));
+                }
+                List<String> orphaned = releaseInto(batch, counts, outgoing);
+                write(batch);
+                written = true;
+                return orphaned;
+            } catch (RocksDBException e) {
+                throw new MetadataStoreException("Committing " + metadata.key() + " failed", e);
+            } finally {
+                if (!written) {
+                    pins.pinAll(incoming);   // the caller still holds them and will unwind
+                }
+            }
         } finally {
             lock.writeLock().unlock();
         }
@@ -267,7 +296,7 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
             }
             ObjectMetadata removed = found.get();
             batch.delete(objectsCf, MetadataCodec.encodeKey(key));
-            List<String> orphaned = releaseInto(batch, removed.chunkHashes());
+            List<String> orphaned = releaseInto(batch, currentCounts(removed.chunkHashes()), removed.chunkHashes());
             write(batch);
             return Optional.of(new DeleteResult(removed, orphaned));
         } catch (RocksDBException e) {
@@ -278,25 +307,31 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
     }
 
     /**
-     * Stages one decrement per occurrence into {@code batch} and returns the hashes that reached
-     * zero. Counts are tracked in a local map first, so a hash appearing several times in
-     * {@code hashes} decrements several times even though the batch is not readable mid-flight.
+     * Stages one committed-reference decrement per occurrence into {@code batch} and returns the
+     * hashes orphaned by it: those whose committed count reached zero and that no pin holds.
+     *
+     * <p>{@code counts} is the caller's running view of committed counts, updated in place, so
+     * a hash appearing several times decrements several times even though the batch is not
+     * readable mid-flight, and so a commit's increments are seen by its own decrements.
      */
-    private List<String> releaseInto(WriteBatch batch, List<String> hashes) {
-        Map<String, Long> counts = currentCounts(hashes);
+    private List<String> releaseInto(WriteBatch batch, Map<String, Long> counts, List<String> hashes) {
         List<String> orphaned = new ArrayList<>();
         try {
             for (String hash : hashes) {
                 long current = counts.getOrDefault(hash, 0L);
                 if (current <= 0) {
+                    // Only reachable if an object's chunk list and the counts disagree, which
+                    // would mean the store itself is corrupt.
                     throw new IllegalStateException(
-                            "release of unreferenced chunk " + hash + "; retain/release are unbalanced");
+                            "committed chunk " + hash + " has no reference count; the store is inconsistent");
                 }
                 long next = current - 1;
                 counts.put(hash, next);
                 if (next == 0) {
                     batch.delete(chunkRefsCf, hashKey(hash));   // no zero-valued entries
-                    orphaned.add(hash);
+                    if (pins.count(hash) == 0) {
+                        orphaned.add(hash);
+                    }
                 } else {
                     batch.put(chunkRefsCf, hashKey(hash), MetadataCodec.encodeRefCount(next));
                 }
@@ -327,11 +362,14 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
         }
     }
 
-    /** Snapshots the counts for the distinct hashes in {@code hashes}, for in-memory arithmetic. */
-    private Map<String, Long> currentCounts(List<String> hashes) {
+    /** Snapshots the committed counts for the distinct hashes given, for in-memory arithmetic. */
+    @SafeVarargs
+    private Map<String, Long> currentCounts(List<String>... hashLists) {
         Map<String, Long> counts = new LinkedHashMap<>();
-        for (String hash : hashes) {
-            counts.computeIfAbsent(hash, this::readCount);
+        for (List<String> hashes : hashLists) {
+            for (String hash : hashes) {
+                counts.computeIfAbsent(hash, this::readCount);
+            }
         }
         return counts;
     }
@@ -391,17 +429,17 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
 
     // --- diagnostics, mirroring InMemoryMetadataStore -----------------------------------------
 
-    /** Current reference count, 0 if absent. */
+    /** Committed references plus pins, 0 if absent. */
     public int refCount(String hash) {
         lock.readLock().lock();
         try {
-            return (int) Math.min(Integer.MAX_VALUE, readCount(hash));
+            return (int) Math.min(Integer.MAX_VALUE, readCount(hash) + pins.count(hash));
         } finally {
             lock.readLock().unlock();
         }
     }
 
-    /** A snapshot of every tracked hash. Should never contain a zero. */
+    /** Committed references plus pins for every tracked hash. Should never contain a zero. */
     public Map<String, Integer> refCounts() {
         lock.readLock().lock();
         try (RocksIterator it = db.newIterator(chunkRefsCf)) {
@@ -410,7 +448,18 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
             for (it.seekToFirst(); it.isValid(); it.next()) {
                 counts.put(hex.formatHex(it.key()), (int) MetadataCodec.decodeRefCount(it.value()));
             }
+            pins.snapshot().forEach((hash, pinned) -> counts.merge(hash, pinned, Integer::sum));
             return Map.copyOf(counts);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /** Committed references alone, excluding pins: what a restart would recover. */
+    public int committedRefCount(String hash) {
+        lock.readLock().lock();
+        try {
+            return (int) Math.min(Integer.MAX_VALUE, readCount(hash));
         } finally {
             lock.readLock().unlock();
         }
@@ -423,6 +472,11 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
         } finally {
             lock.readLock().unlock();
         }
+    }
+
+    /** Visible for tests: advances once per key written, so it shows whether a call wrote. */
+    long latestSequenceNumber() {
+        return db.getLatestSequenceNumber();
     }
 
     public Path directory() {

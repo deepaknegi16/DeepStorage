@@ -1,6 +1,6 @@
 # DeepStorage — Low Level Design
 
-**Status:** Milestone 1 implemented and verified; metadata persistence added · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-09-28
+**Status:** Milestone 1 implemented and verified; metadata persistence and in-memory pins added · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-10-24
 
 Companion to the [HLD](HLD.md), which covers context and rationale. This document covers
 mechanics: types, contracts, algorithms, concurrency, failure handling, and the test that pins
@@ -104,14 +104,20 @@ public interface MetadataStore {
     Optional<ObjectMetadata> getAndRetain(String key);   // pins the chunk list, atomically
     ListPage list(String prefix, int limit);
 
-    void retain(String hash);                            // rc++ (ingest, per chunk discovered)
-    List<String> release(List<String> hashes);           // rc-- per occurrence → orphans
-    List<String> commit(ObjectMetadata metadata);        // install; release PREVIOUS list → orphans
+    void retain(String hash);                            // pin++ (ingest, per chunk discovered)
+    List<String> release(List<String> hashes);           // pin-- per occurrence → orphans
+    List<String> commit(ObjectMetadata metadata);        // pins → committed; release PREVIOUS → orphans
     Optional<DeleteResult> delete(String key);
 }
 ```
 
-Two design points:
+Design points:
+
+**Two halves to every count.** `rc[h] = committed[h] + pins[h]`. Committed references are the
+durable half; pins, held by uploads not yet committed and downloads still streaming, live only in
+memory (a `PinTable`) because no request outlives the process. `retain`, `getAndRetain` and
+`release` touch pins only, so they do no I/O; `release` cannot drop a committed reference, and
+`commit` refuses, changing nothing, unless the caller holds one pin per occurrence it installs.
 
 **Metadata and refcounts behind one interface.** They must change atomically — otherwise a
 reader can see a chunk list pointing at blobs nobody has pinned, or counts for an object that
@@ -199,7 +205,8 @@ together.
 
 ```java
 private final NavigableMap<String, ObjectMetadata> objects = new TreeMap<>();
-private final Map<String, Integer> chunkRefs = new TreeMap<>();   // invariant: every value ≥ 1
+private final Map<String, Integer> chunkRefs = new TreeMap<>();   // committed only; every value ≥ 1
+private final PinTable pins = new PinTable();                      // in-flight; every value ≥ 1
 private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 ```
 
@@ -208,46 +215,61 @@ breaking at the first non-match), so cost is proportional to matches rather than
 and results come out sorted. That is also the shape a RocksDB iterator gives, so the listing
 semantics survive the swap.
 
-**One `ReentrantReadWriteLock` guards both maps.** A `ConcurrentHashMap` per map would not be
+The in-memory store splits committed references from pins exactly as the RocksDB store does,
+though nothing here is durable: the split is observable through the interface, and the contract
+suite asserts it of both.
+
+**One `ReentrantReadWriteLock` guards all three.** A `ConcurrentHashMap` per map would not be
 enough: every mutation touches both. Write lock: `retain`, `release`, `commit`, `delete`,
 `getAndRetain`. Read lock: `get`, `list`, and the test-visible accessors.
 
 ### `releaseLocked` — the reclamation rule
 
 ```java
-for (String hash : hashes) {
+for (String hash : hashes) {                    // committed references
     Integer current = chunkRefs.get(hash);
-    if (current == null) throw new IllegalStateException("retain/release unbalanced: " + hash);
-    if (current == 1) { chunkRefs.remove(hash); orphaned.add(hash); }   // no zero-valued entries
+    if (current == null) throw new IllegalStateException("store is inconsistent: " + hash);
+    if (current == 1) { chunkRefs.remove(hash); if (pins.count(hash) == 0) orphaned.add(hash); }
     else              { chunkRefs.put(hash, current - 1); }
 }
+// release(): pins.unpinAll(hashes), then report those whose committed count is also zero
 ```
 
 Iterating the list means a hash appearing twice is released twice — occurrence symmetry (HLD
-§8.2). Underflow **throws** rather than drifting: a store that quietly loses count would report
-live blobs as reclaimable. Call sites that unwind a failed upload guard the throw so it cannot
-mask an original error (§8.2 below).
+§8.2). A hash is an orphan only when **both** halves reach zero, which is what lets an in-flight
+pin protect a blob through the delete of its last committed object. `PinTable.unpinAll`
+validates the whole list before changing anything, and an unpin without a matching pin **throws**
+rather than drifting: a store that quietly loses count would report live blobs as reclaimable.
+Call sites that unwind a failed upload guard the throw so it cannot mask an original error (§8.2
+below).
 
 ### `commit`
 
 ```java
+pins.unpinAll(metadata.chunkHashes());                   // throws, changing nothing, if not held
+metadata.chunkHashes().forEach(h -> chunkRefs.merge(h, 1, Integer::sum));
 ObjectMetadata previous = objects.put(metadata.key(), metadata);
 return previous == null ? List.of() : releaseLocked(previous.chunkHashes());
 ```
 
-It deliberately does **not** release the new object's chunks — those retains, taken during
-ingest, *become* its committed references.
+It deliberately does **not** release the new object's chunks — the pins taken during ingest are
+*converted* into its committed references, and that happens before the old version is released.
 
 ### Refcount state, worked
 
 `[A,B,C]` overwritten with `[A,B,D]`:
 
+Each cell is `committed + pins`:
+
 | Step | rc[A] | rc[B] | rc[C] | rc[D] | Orphans |
 |---|---|---|---|---|---|
-| committed `[A,B,C]` | 1 | 1 | 1 | – | |
-| ingest retains A, B, D | 2 | 2 | 1 | 1 | |
-| blobs written | 2 | 2 | 1 | 1 | |
-| `commit` releases `[A,B,C]` | **1** | **1** | **0** | 1 | `[C]` |
+| committed `[A,B,C]` | 1+0 | 1+0 | 1+0 | – | |
+| ingest retains A, B, D | 1+1 | 1+1 | 1+0 | 0+1 | |
+| blobs written | 1+1 | 1+1 | 1+0 | 0+1 | |
+| `commit` converts pins | 2+0 | 2+0 | 1+0 | 1+0 | |
+| `commit` releases `[A,B,C]` | **1+0** | **1+0** | **0+0** | 1+0 | `[C]` |
+
+The last two rows are one critical section and, in RocksDB, one `WriteBatch`.
 
 A and B go 1→2→1 and never touch zero. Under the naive "release old first" ordering they would
 hit zero and blobs A and B would be unlinked while the new object referenced them.
@@ -266,7 +288,14 @@ The default implementation. Two column families mirror the interface's two keysp
 | Column family | Key | Value |
 |---|---|---|
 | `objects` | UTF-8 object key | `MetadataCodec` object record |
-| `chunk_refs` | raw 32-byte chunk hash | big-endian `i64` count |
+| `chunk_refs` | raw 32-byte chunk hash | big-endian `i64` count of **committed** occurrences |
+
+Pins are not stored here: they live in the same in-memory `PinTable` the in-memory store uses,
+under the same lock, and the orphan decision reads both. `retain`, `getAndRetain` and `release`
+therefore perform no RocksDB write at all, and `commit` folds the upload's pins into its batch.
+A failed write restores the pins it removed, so the caller can still unwind. A restart begins with
+no pins — correct, since no request survives it — so a crash mid-upload leaves blob files but no
+stray reference count.
 
 RocksDB requires the `default` column family to be opened even though nothing uses it.
 
@@ -293,20 +322,20 @@ So: **the lock provides isolation, the batch provides atomic durable application
 Combined with the blob's own `FileChannel.force(true)` before its rename, the whole write path is
 durable before a `201` is sent — a response can never outlive the data it reports.
 
-Measured cost on a 2020-era SSD: **~8 ms per fsync** (64 KiB objects at 25.0 ms with sync on
-versus 17.1 ms off; absolute figures are dominated by per-request `curl` startup, so the delta is
-the signal). Because `ObjectStorageService` retains each chunk as a separate call, ingest performs
-**one fsync per chunk plus one for the commit** — the whole of the 8.7 s → 12.2 s regression on the
-2 GiB case.
+Because pins are in memory, ingest performs **one metadata fsync per object** — the commit's —
+however many chunks it has, and a download performs none. Measured against the store directly
+with sync on (512 retains of one hash plus a commit, the 2 GiB all-zeros shape): **~1.4 s before,
+~5 ms after**, i.e. 513 fsyncs at ~2.7 ms each reduced to one. `onlyCommitWrites` pins this by
+asserting RocksDB's sequence number does not move across retains, `getAndRetain` or `release`.
 
-Batching an upload's retains into its commit would make that one fsync per object. It is
-deliberately *not* done here, because retain-before-write exists so a concurrent delete cannot
-sweep a blob mid-upload (§8.1): the pins must be visible to other threads from the moment each
-chunk is written, even if they are not yet on disk. Deferring them to commit therefore needs a
-separate in-memory pin set, which is a design change rather than a configuration one. Relaxing to
-`sync-writes=false` and relying on the WAL being a sequential log — so the commit's fsync also
-persists the preceding retains — looks sound but depends on WAL-rotation behaviour that has not
-been verified here, and is not something to assume for a durability guarantee.
+The rejected alternative was keeping durable retains with `sync-writes=false` and relying on the
+WAL being a sequential log, so the commit's fsync would also persist the preceding retains. It
+depends on WAL-rotation behaviour not verified here, and would still persist pins that a crash
+then strands forever.
+
+End-to-end upload time is now dominated by the **blob** fsync, which every chunk pays —
+duplicates included — and is a full device flush on macOS. Its run-to-run noise (7–13 s on the
+same 2 GiB build) is larger than the metadata saving, so wall-clock is not the measure to use.
 
 ### Listing
 
@@ -398,7 +427,8 @@ Three things worth naming:
 - **Both digests are locals.** A shared `MessageDigest` field would be mutated by every
   concurrent upload at once, producing hashes belonging to no object in particular. `digest()`
   resets the instance, so the per-chunk digest starts clean each time.
-- **`retain` precedes `blobs.put`.** This is HLD §6.2 in code.
+- **`retain` precedes `blobs.put`.** This is HLD §6.2 in code. The pin is in memory, so it costs
+  no I/O, but it is visible to a concurrent delete at once.
 - **The unwind is in a `finally`.** Retain-first makes it exact: the chunks written so far are
   pinned, so releasing precisely those pins identifies precisely the blobs to reclaim.
 
@@ -573,13 +603,13 @@ clearer and free of the converter's length quirk.
 | `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
 | `FileSystemBlobStoreTest` | 11 | Fan-out path, offset/length slicing, idempotent `put`, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
-| `MetadataStoreContractTest` | 29 **× 2 stores** | **Overwrite orphan set**, occurrence symmetry, unbalanced release, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
-| `RocksDbMetadataStoreTest.Persistence` | 7 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; durable delete and overwrite; listing after restart; exclusive directory lock |
+| `MetadataStoreContractTest` | 35 **× 2 stores** | **Overwrite orphan set**, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
+| `RocksDbMetadataStoreTest.Persistence` | 10 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock |
 | `MetadataCodecTest` | 25 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records |
 | `ObjectStorageServiceTest` | 17 | Real chunker + blob store + KV together: round trip, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios |
 | `InternalObjectControllerIntegrationTest` | 11 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys |
 | `ObjectControllerTest` | 14 | Routing, key capture, HEAD not downloading, route precedence, error forwarding |
-| **Total automated** | **185** | |
+| **Total automated** | **200** | |
 | `scripts/e2e.sh` | 42 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling |
 | `scripts/durability.sh` | 13 checks | Restarts chunk-service; asserts recovery and that a second instance refuses the same root |
 
@@ -633,7 +663,7 @@ not reach.
 | `deepstorage.storage.root` | `./data` | Holds `blobs/`, `tmp/` and `metadata/` |
 | `deepstorage.metadata.engine` | `rocksdb` | Or `memory`, which logs a warning because a restart then orphans every blob |
 | `deepstorage.metadata.directory` | `<root>/metadata` | So a node's whole state lives under one root |
-| `deepstorage.metadata.sync-writes` | `true` | fsync each metadata write before acknowledging it |
+| `deepstorage.metadata.sync-writes` | `true` | fsync each metadata write before acknowledging it — one per uploaded object; pins are never written |
 | `deepstorage.storage.chunk-size` | `4MB` | Spring `DataSize`, binary units. Changing it does not rewrite existing objects — each records its own chunk list, so old objects keep reading correctly |
 | `server.tomcat.max-swallow-size` | `-1` | §10 |
 | `server.tomcat.threads.max` | `32` | §10 |
@@ -669,6 +699,7 @@ singular `spring.http.client.*` no longer exists. Not used here — the client i
 - **Reclaiming space** happens synchronously on overwrite and delete. There is no background GC,
   so a blob leaked by a crash between its write and its commit — or by `unlinkOrphans` failing,
   which is logged at ERROR — stays until removed by hand. A sweep comparing `blobs/` against the
-  KV is now feasible, since the KV survives a restart, and is the next item after batching retains.
+  KV is now feasible, since the KV survives a restart, and is the next roadmap item. A crash
+  mid-upload leaks only blob files, never a reference count, because pins are not persisted.
 - **Metadata size** is roughly 32 bytes per chunk plus a small per-object header, so ~8 KB per
   GiB of stored data at the 4 MiB chunk size. The 2 GiB proof measured 228 KB.

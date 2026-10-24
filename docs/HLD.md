@@ -1,6 +1,6 @@
 # DeepStorage — High Level Design
 
-**Status:** Milestone 1 implemented and verified; metadata persistence added · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-09-28
+**Status:** Milestone 1 implemented and verified; metadata persistence and in-memory pins added · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-10-24
 
 ---
 
@@ -35,6 +35,14 @@ Each is deferred deliberately, not overlooked; §8 places them.
 Metadata now lives in an embedded RocksDB instance rather than process-local maps, so it survives
 a restart. This closes roadmap item 1 and removes the limit that made a restart orphan every blob
 on disk. It does **not** make the storage tier horizontally scalable — §8 explains why.
+
+### Added since: in-memory pins, one metadata fsync per object
+
+Pins held by in-flight uploads and downloads are no longer persisted. They live in memory beside
+the durable committed counts, under the same lock, and `commit` converts an upload's pins into
+committed references in the batch that installs the object. Ingest drops from one metadata fsync
+per chunk to one per object, downloads write nothing, and a crash mid-upload no longer leaves a
+reference count that nothing can ever release. Closes roadmap item 2.
 
 ---
 
@@ -125,8 +133,11 @@ erDiagram
 Two keyspaces:
 
 - `objects`: `key → ObjectMetadata`, ordered so a prefix listing is a range scan.
-- `chunkRefs`: `hash → int`, where the count is **occurrences across committed objects plus
-  in-flight pins**. Zero means unreachable, so the blob can be unlinked.
+- `chunkRefs`: `hash → int`, the **occurrences across committed objects**. This is the durable
+  half of the count.
+
+The other half, **in-flight pins** from uploads not yet committed and downloads still streaming,
+is held in memory only (§6.2). A blob is unreachable, and can be unlinked, when both are zero.
 
 In RocksDB these are two column families. Keys are UTF-8, so RocksDB's bytewise comparator gives
 exactly code-point order, matching the in-memory store's ordering for every key in the Basic
@@ -216,6 +227,14 @@ Retain-before-write closes two holes that a commit-time increment leaves open:
 - **A write/GC race.** Between "blob written" and "an object references it", the count would be
   zero, so a concurrent delete could sweep it.
 
+**Pins are in memory; committed references are durable.** A pin only has to outlive the request
+that took it, and no request outlives the process, so persisting it buys nothing — and costs one
+fsync per chunk, plus a permanent leak when a crash strands an upload's retains with no object
+to release them. Pins are visible to concurrent operations anyway, because the orphan decision
+reads both halves of the count under the same lock. `commit` converts the upload's pins into
+committed references in the same `WriteBatch` that installs the object, so the durable state only
+ever moves from one consistent committed state to the next.
+
 Counting **occurrences** rather than distinct hashes is what makes a repeated chunk correct with
 no special case. Asymmetry is the bug to avoid: increment-per-occurrence with
 decrement-per-distinct leaks blobs forever; the reverse deletes live data.
@@ -269,18 +288,17 @@ Measured: 2 GiB uploaded and downloaded byte-identically with both JVMs capped a
 `-XX:+ExitOnOutOfMemoryError`; 12.2 s up, 4.2 s down, resident set 23 MiB per process, zero OOM
 events. That measurement is the actual proof that nothing in the path buffers.
 
-**Durability has a measured price.** fsyncing each metadata write costs ~8 ms, and because ingest
-retains every chunk as its own durable write, a large upload pays one fsync per chunk — which is
-the whole of the 8.7 s → 12.2 s difference in the 2 GiB case. Batching an upload's retains into
-its commit would make it one fsync per object; it is listed in the roadmap rather than done,
-because the pins must stay visible to concurrent operations even before they are durable.
+**Durability has a measured price, now paid once per object for metadata.** Pins are in memory
+(§6.2), so ingest's metadata cost is the commit's single fsync: measured against the store, a
+512-chunk ingest went from ~1.4 s of metadata writes to ~5 ms. The remaining per-chunk cost is the
+blob fsync, which is written for every chunk — duplicates included — and now dominates upload time.
 
 ### Known limits
 
 | Limit | Consequence | Resolution |
 |---|---|---|
 | chunk-service single-instance | No storage-tier horizontal scale; enforced by RocksDB's directory lock | Networked metadata service, or key-space sharding |
-| One fsync per chunk on ingest | Large uploads pay for durability linearly in chunk count | Batch an upload's retains into its commit |
+| One blob fsync per chunk on ingest, duplicates included | Large uploads pay for durability linearly in chunk count | Skip the write when the blob already exists; group fsyncs per upload |
 | No orphan sweep | A crash between writing a blob and committing its object leaves an unreferenced blob | A pass comparing `blobs/` against the KV — now feasible, since the KV persists |
 | No parent-directory fsync | A crash right after a blob's atomic rename can lose the directory entry | Java exposes no portable primitive; needs a JNI or external call |
 | Fixed-size chunking | Inserting bytes near the start re-chunks the rest | Content-defined chunking behind `Chunker` |
@@ -292,9 +310,9 @@ because the pins must stay visible to concurrent operations even before they are
 1. ~~**Persistence**~~ — **done.** `RocksDbMetadataStore` behind the existing interface, each
    mutation one `WriteBatch` across both column families. Removed the restart limit; the
    single-instance limit remains, because an embedded store cannot be shared between processes.
-2. **Batch ingest retains** — one fsync per object instead of per chunk. Needs the pins to stay
-   visible to concurrent operations before they are durable, so it is a design change, not a
-   config change.
+2. ~~**Batch ingest retains**~~ — **done.** Pins live in memory beside the durable committed
+   counts, under the same lock; `commit` converts them in the batch that installs the object. One
+   metadata fsync per object instead of per chunk.
 3. **Orphan sweep** — compare `blobs/` against the KV and reclaim what nothing references. Only
    meaningful now that the KV survives a restart.
 4. **Range reads** — nearly free with fixed chunks: `chunkIndex = offset / chunkSize`.
@@ -311,15 +329,15 @@ because the pins must stay visible to concurrent operations even before they are
 
 | Layer | Coverage |
 |---|---|
-| Unit (150 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery |
+| Unit (165 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing |
 | Slice (14) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding |
 | Integration (11) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json |
 | End-to-end (42 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling |
 | Durability (13 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive; a second instance refuses the same root |
 | Load/memory | 2 GiB round trip under a 256 MiB heap |
 
-**185 automated tests plus 55 script checks, all passing.** See [LLD](LLD.md) §11 for the
+**200 automated tests plus 55 script checks, all passing.** See [LLD](LLD.md) §11 for the
 test-by-test breakdown.
 
 The contract suite is the strongest evidence that adding persistence changed nothing observable:
-all 29 behaviours are asserted of the in-memory and RocksDB stores alike.
+all 35 behaviours are asserted of the in-memory and RocksDB stores alike.

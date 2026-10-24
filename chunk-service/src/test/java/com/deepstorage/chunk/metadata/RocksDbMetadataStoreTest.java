@@ -197,6 +197,68 @@ class RocksDbMetadataStoreTest extends MetadataStoreContractTest {
         }
 
         /**
+         * Pins belong to requests, and no request survives a restart. Had they been persisted, an
+         * upload interrupted by a crash would leave its retains counted forever, with no object
+         * behind them and so nothing that could ever release them.
+         */
+        @Test
+        @DisplayName("pins do not survive a restart; committed references do")
+        void pinsAreNotPersisted() {
+            dir = tempDir.resolve("pins");
+            String a = hash("A");
+            String b = hash("B");
+
+            try (RocksDbMetadataStore first = open(true)) {
+                first.retain(a);
+                first.commit(sample("report.bin", a));
+                first.getAndRetain("report.bin").orElseThrow();   // a download still streaming
+                first.retain(b);                                  // an upload that never commits
+                assertEquals(2, first.refCount(a));
+                assertEquals(1, first.committedRefCount(a));
+                assertEquals(1, first.refCount(b));
+            }
+
+            try (RocksDbMetadataStore reopened = open(true)) {
+                assertEquals(1, reopened.refCount(a), "only the committed reference comes back");
+                assertEquals(0, reopened.refCount(b), "the interrupted upload must leave no count behind");
+                assertEquals(Map.of(a, 1), reopened.refCounts());
+            }
+        }
+
+        /**
+         * The point of the change: ingest's per-chunk retains must not each cost a durable write.
+         * RocksDB's sequence number advances once per key written, so an unchanged sequence number
+         * proves nothing reached the WAL, and therefore nothing was fsynced.
+         */
+        @Test
+        @DisplayName("retain, getAndRetain and release write nothing; commit writes once")
+        void onlyCommitWrites() {
+            dir = tempDir.resolve("writes");
+            List<String> chunks = List.of(hash("A"), hash("B"), hash("C"), hash("A"));
+
+            try (RocksDbMetadataStore store = open(true)) {
+                long before = store.latestSequenceNumber();
+                chunks.forEach(store::retain);
+                assertEquals(before, store.latestSequenceNumber(), "retain must not write");
+
+                store.commit(sample("report.bin", chunks.toArray(String[]::new)));
+                long afterCommit = store.latestSequenceNumber();
+                assertTrue(afterCommit > before, "commit is the one durable write");
+
+                ObjectMetadata pinned = store.getAndRetain("report.bin").orElseThrow();
+                store.release(pinned.chunkHashes());
+                assertEquals(afterCommit, store.latestSequenceNumber(), "a download must not write");
+            }
+        }
+
+        @Test
+        @DisplayName("retain rejects a malformed hash before anything is written")
+        void retainValidatesTheHash() {
+            assertThrows(IllegalArgumentException.class, () -> store.retain("not-a-hash"));
+            assertEquals(Map.of(), refCounts());
+        }
+
+        /**
          * RocksDB takes an exclusive lock on its directory, so this is the mechanism that makes
          * running two chunk-service instances against one storage root fail loudly at startup
          * instead of quietly corrupting state.

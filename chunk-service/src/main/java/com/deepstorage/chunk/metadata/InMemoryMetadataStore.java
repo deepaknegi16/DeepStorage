@@ -26,14 +26,21 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * rule that keeps them short is that <strong>callers do blob I/O outside the lock</strong>, which
  * is why the mutating methods return orphan lists instead of unlinking anything themselves.
  *
+ * <h2>Committed references and pins</h2>
+ * Counts are split the same way {@link RocksDbMetadataStore} splits them &mdash; committed
+ * references in one map, in-flight pins in a {@link PinTable} &mdash; even though nothing here is
+ * durable. The split is observable (a release can only drop a pin, a commit must hold a pin for
+ * every chunk it installs), and the contract suite asserts it of both implementations.
+ *
  * <p>A {@link TreeMap} rather than a hash map, so prefix listings are an ordered range scan and
  * results come out sorted by key &mdash; the same shape a RocksDB iterator would give.
  */
 public final class InMemoryMetadataStore implements MetadataStore {
 
     private final NavigableMap<String, ObjectMetadata> objects = new TreeMap<>();
-    /** Invariant: every value is >= 1. Entries are removed when they reach zero. */
+    /** Committed occurrences only. Invariant: every value is >= 1; zeros are removed. */
     private final Map<String, Integer> chunkRefs = new TreeMap<>();
+    private final PinTable pins = new PinTable();
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
     @Override
@@ -54,9 +61,7 @@ public final class InMemoryMetadataStore implements MetadataStore {
             if (metadata == null) {
                 return Optional.empty();
             }
-            for (String hash : metadata.chunkHashes()) {
-                retainLocked(hash);
-            }
+            pins.pinAll(metadata.chunkHashes());
             return Optional.of(metadata);
         } finally {
             lock.writeLock().unlock();
@@ -94,7 +99,7 @@ public final class InMemoryMetadataStore implements MetadataStore {
     public void retain(String hash) {
         lock.writeLock().lock();
         try {
-            retainLocked(hash);
+            pins.pin(hash);
         } finally {
             lock.writeLock().unlock();
         }
@@ -107,7 +112,7 @@ public final class InMemoryMetadataStore implements MetadataStore {
         }
         lock.writeLock().lock();
         try {
-            return releaseLocked(hashes);
+            return pins.unpinAll(hashes).stream().filter(hash -> !chunkRefs.containsKey(hash)).toList();
         } finally {
             lock.writeLock().unlock();
         }
@@ -117,10 +122,13 @@ public final class InMemoryMetadataStore implements MetadataStore {
     public List<String> commit(ObjectMetadata metadata) {
         lock.writeLock().lock();
         try {
+            // The upload's pins become the new object's committed references. Transferred
+            // before the old version is released, so chunks the versions share never touch zero.
+            pins.unpinAll(metadata.chunkHashes());
+            for (String hash : metadata.chunkHashes()) {
+                chunkRefs.merge(hash, 1, Integer::sum);
+            }
             ObjectMetadata previous = objects.put(metadata.key(), metadata);
-            // The new object's chunks were retained during ingest; those retains become its
-            // committed references, so they are deliberately not released here. Only the
-            // version being replaced gives up its references.
             return previous == null ? List.of() : releaseLocked(previous.chunkHashes());
         } finally {
             lock.writeLock().unlock();
@@ -141,25 +149,22 @@ public final class InMemoryMetadataStore implements MetadataStore {
         }
     }
 
-    private void retainLocked(String hash) {
-        chunkRefs.merge(hash, 1, Integer::sum);
-    }
-
+    /** Drops committed references; a hash is orphaned only if no pin holds it either. */
     private List<String> releaseLocked(List<String> hashes) {
         List<String> orphaned = new ArrayList<>();
         for (String hash : hashes) {
             Integer current = chunkRefs.get(hash);
             if (current == null) {
-                // A retain and a release have gone out of balance. Loud rather than silent: the
-                // alternative is a store that quietly drifts and reports blobs as reclaimable
-                // while objects still point at them. Callers unwinding a failed upload guard
-                // this so it cannot mask an original error.
+                // Only reachable if an object's chunk list and the counts disagree, which
+                // would mean the store itself is corrupt.
                 throw new IllegalStateException(
-                        "release of unreferenced chunk " + hash + "; retain/release are unbalanced");
+                        "committed chunk " + hash + " has no reference count; the store is inconsistent");
             }
             if (current == 1) {
                 chunkRefs.remove(hash);   // keep the map free of zero-valued entries
-                orphaned.add(hash);
+                if (pins.count(hash) == 0) {
+                    orphaned.add(hash);
+                }
             } else {
                 chunkRefs.put(hash, current - 1);
             }
@@ -167,21 +172,23 @@ public final class InMemoryMetadataStore implements MetadataStore {
         return orphaned;
     }
 
-    /** Visible for tests and diagnostics: current reference count, 0 if absent. */
+    /** Visible for tests and diagnostics: committed references plus pins, 0 if absent. */
     public int refCount(String hash) {
         lock.readLock().lock();
         try {
-            return chunkRefs.getOrDefault(hash, 0);
+            return chunkRefs.getOrDefault(hash, 0) + pins.count(hash);
         } finally {
             lock.readLock().unlock();
         }
     }
 
-    /** Visible for tests: a snapshot of every tracked hash. Should never contain a zero. */
+    /** Visible for tests: committed references plus pins for every tracked hash. Never a zero. */
     public Map<String, Integer> refCounts() {
         lock.readLock().lock();
         try {
-            return Map.copyOf(chunkRefs);
+            Map<String, Integer> counts = new TreeMap<>(chunkRefs);
+            pins.snapshot().forEach((hash, pinned) -> counts.merge(hash, pinned, Integer::sum));
+            return Map.copyOf(counts);
         } finally {
             lock.readLock().unlock();
         }

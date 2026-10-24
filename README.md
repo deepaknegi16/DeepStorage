@@ -124,16 +124,18 @@ to a single blob with 512 references, which survives a restart and is reclaimed 
 reports: the blob is already fsynced before its rename, so the whole write path is durable before
 the response is sent.
 
-The cost is real and worth knowing. Measured on this machine, an fsync adds **~8 ms per metadata
-write** (64 KiB objects: 25.0 ms each with sync on, 17.1 ms with it off — treat the delta as the
-signal, since the absolute figures are dominated by per-request `curl` startup). Because ingest
-retains each chunk as a separate durable write, a large upload pays one fsync *per chunk*: the
-2 GiB case above is 12.2 s with sync on versus 8.7 s with the in-memory store.
+Ingest pays **one metadata fsync per object**, not per chunk. The pins an upload takes on its
+chunks as it goes are held in memory — they only have to outlive the request, and no request
+outlives the process — and the commit turns them into durable references in the same atomic
+write that installs the object. Downloads pin in memory too, so they write nothing at all.
+Measured against the store directly, the metadata cost of a 512-chunk (2 GiB) ingest fell from
+~1.4 s (513 fsyncs) to ~5 ms (one). See [docs/LLD.md](docs/LLD.md) §6 for why the pins stay
+visible to concurrent deletes even though they are never persisted.
 
-Batching an upload's retains into the commit would reduce that to one fsync per object. It is not
-done yet because it needs care: retain-before-write exists so a concurrent delete cannot sweep a
-blob mid-upload, so the pins must stay visible to other threads even if they are not yet durable.
-See [docs/LLD.md](docs/LLD.md) §6 for the reasoning.
+What remains per chunk is the **blob** fsync: every chunk is written to a temp file and fsynced
+before its rename, duplicates included. On macOS that is a full device flush per 4 MiB, and it is
+now what dominates upload time — and its noise (the same build varies 7–13 s on the 2 GiB case
+run to run) is why the metadata saving does not show up clearly in end-to-end wall-clock.
 
 ## Documentation
 
@@ -176,10 +178,10 @@ chunk 7 after `Content-Length` had already been sent.
   rather than corrupting anything — the constraint is enforced, not just documented. Sharing the
   storage tier needs a networked metadata service or key-space sharding. data-service scales
   freely.
-- **Ingest fsyncs once per chunk**, so large uploads pay for durability linearly in chunk count.
-  See *Metadata durability* above.
+- **Every chunk's blob is fsynced, duplicates included**, so large uploads pay for durability
+  linearly in chunk count. Metadata is one fsync per object. See *Metadata durability* above.
 - **There is no orphan sweep.** A crash between writing a blob and committing its object leaves
-  an unreferenced blob behind. The window is now small — before persistence, *every* blob was
+  an unreferenced blob behind (but no stray reference count — pins are not persisted). The window is now small — before persistence, *every* blob was
   orphaned by a restart — but reclaiming it still needs a pass comparing `blobs/` against the KV.
 - No authentication, no multipart upload, no range reads, no replication.
 - Fixed-size chunking means inserting bytes near the start of an object re-chunks the rest.

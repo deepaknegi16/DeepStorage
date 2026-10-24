@@ -160,6 +160,52 @@ abstract class MetadataStoreContractTest {
         }
 
         @Test
+        @DisplayName("release drops pins only; a committed reference cannot be released")
+        void releaseCannotDropACommittedReference() {
+            ingest("report.bin", h("A"));
+
+            assertThrows(IllegalStateException.class, () -> store.release(List.of(h("A"))));
+            assertEquals(1, refCount(h("A")), "the failed release must change nothing");
+        }
+
+        @Test
+        @DisplayName("a failed release changes nothing, even for the occurrences that were pinned")
+        void failedReleaseIsAllOrNothing() {
+            store.retain(h("A"));
+
+            assertThrows(IllegalStateException.class, () -> store.release(List.of(h("A"), h("B"))));
+            assertEquals(1, refCount(h("A")));
+        }
+
+        /**
+         * The window retain-before-write exists for: an upload has pinned A and is writing it while
+         * the only committed object referencing A is deleted. The pin must hold the blob.
+         */
+        @Test
+        @DisplayName("an in-flight pin keeps a chunk alive through the delete of its last object")
+        void pinOutlivesTheLastCommittedReference() {
+            ingest("old.bin", h("A"));
+            store.retain(h("A"));   // a concurrent upload of the same content
+
+            assertEquals(List.of(), store.delete("old.bin").orElseThrow().orphans());
+            assertEquals(1, refCount(h("A")));
+
+            assertEquals(List.of(), store.commit(metadata("new.bin", h("A"))));
+            assertEquals(1, refCount(h("A")));
+        }
+
+        @Test
+        @DisplayName("an aborted upload's release orphans a chunk whose last object went meanwhile")
+        void abortedUploadOrphansWhatItAloneHeld() {
+            ingest("old.bin", h("A"));
+            store.retain(h("A"));
+            store.delete("old.bin");
+
+            assertEquals(List.of(h("A")), store.release(List.of(h("A"))));
+            assertEquals(Map.of(), refCounts());
+        }
+
+        @Test
         @DisplayName("releasing an empty list is a no-op")
         void releasingNothingIsFine() {
             assertEquals(List.of(), store.release(List.of()));
@@ -217,6 +263,27 @@ abstract class MetadataStoreContractTest {
 
             assertEquals(List.of(h("A"), h("B")), ingest("report.bin", h("C")));
             assertEquals(Map.of(h("C"), 1), refCounts());
+        }
+
+        @Test
+        @DisplayName("a commit without pins for its chunks is refused and changes nothing")
+        void commitRequiresPins() {
+            assertThrows(IllegalStateException.class, () -> store.commit(metadata("report.bin", h("A"))));
+
+            assertEquals(Optional.empty(), store.get("report.bin"));
+            assertEquals(Map.of(), refCounts());
+        }
+
+        @Test
+        @DisplayName("a commit needs one pin per occurrence, and a refused one keeps the pins it had")
+        void commitRequiresOnePinPerOccurrence() {
+            store.retain(h("Z"));
+
+            assertThrows(IllegalStateException.class, () -> store.commit(metadata("zeros.bin", h("Z"), h("Z"))));
+
+            assertEquals(Optional.empty(), store.get("zeros.bin"));
+            assertEquals(1, refCount(h("Z")), "the caller still holds its pin and must be able to release it");
+            assertEquals(List.of(h("Z")), store.release(List.of(h("Z"))));
         }
 
         @Test

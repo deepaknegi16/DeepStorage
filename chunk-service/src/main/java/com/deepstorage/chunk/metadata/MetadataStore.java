@@ -23,7 +23,16 @@ import java.util.Optional;
  *         + (occurrences retained by in-flight uploads and downloads)
  * </pre>
  * so {@code rc[h] == 0} means nothing references the blob, committed or in flight, and it is
- * safe to unlink. Two consequences the implementation depends on:
+ * safe to unlink.
+ *
+ * <p>The two terms are held separately. Committed references are durable; in-flight ones are
+ * <em>pins</em>, which live only as long as the process, since no request outlives it. Taking or
+ * dropping a pin ({@link #retain}, {@link #getAndRetain}, {@link #release}) therefore costs no
+ * I/O, and {@link #commit} converts an upload's pins into committed references in the same atomic
+ * write that installs the object. Implementations must consult both terms under one lock, so a
+ * pin is visible to a concurrent delete the moment it is taken.
+ *
+ * <p>Two further consequences the implementation depends on:
  *
  * <p><strong>Occurrences, not distinct hashes.</strong> A chunk that repeats within one object
  * (12 MiB of zeros is three occurrences of one hash) counts three times, and is released three
@@ -77,15 +86,20 @@ public interface MetadataStore {
 
     ListPage list(String prefix, int limit);
 
-    /** Pins one chunk. Used during ingest, once per chunk as it is discovered. */
+    /**
+     * Pins one chunk. Used during ingest, once per chunk as it is discovered. In memory only: a
+     * pin is visible to other operations at once, but is not persisted and does not survive a
+     * restart.
+     */
     void retain(String hash);
 
     /**
-     * Drops one reference per element, so a list containing a hash twice releases it twice.
+     * Drops one pin per element, so a list containing a hash twice releases it twice. Only pins
+     * can be released this way; committed references go with {@link #commit} and {@link #delete}.
      *
-     * @return hashes that reached zero references
-     * @throws IllegalStateException if a hash has no reference to drop, which means a retain and
-     *                               a release have gone out of balance somewhere
+     * @return hashes that reached zero references, pinned and committed
+     * @throws IllegalStateException if an occurrence is not pinned, which means a retain and a
+     *                               release have gone out of balance somewhere; nothing changes
      */
     List<String> release(List<String> hashes);
 
@@ -93,10 +107,13 @@ public interface MetadataStore {
      * Installs {@code metadata} under its key and releases the chunk list of the version it
      * replaces, if any.
      *
-     * <p>It does <em>not</em> release the new object's chunks: those retains, taken during
-     * ingest, become the committed references.
+     * <p>It does <em>not</em> release the new object's chunks: the pins taken during ingest,
+     * one per occurrence, are converted into the committed references, atomically with
+     * installing the metadata.
      *
      * @return hashes orphaned by the replaced version
+     * @throws IllegalStateException if the caller does not hold a pin for every occurrence in the
+     *                               chunk list; nothing changes
      */
     List<String> commit(ObjectMetadata metadata);
 
