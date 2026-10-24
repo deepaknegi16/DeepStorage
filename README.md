@@ -184,9 +184,6 @@ chunk 7 after `Content-Length` had already been sent.
 - **There is no orphan sweep.** A crash between writing a blob and committing its object leaves
   an unreferenced blob behind (but no stray reference count — pins are not persisted). The window is now small — before persistence, *every* blob was
   orphaned by a restart — but reclaiming it still needs a pass comparing `blobs/` against the KV.
-- **An unlink race can lose a freshly written blob.** Orphans are unlinked outside the metadata
-  lock without a re-check, so a concurrent upload of identical content can have its blob removed
-  just before it commits. Narrow, but silent; it is the next fix. See [CHANGELOG.md](CHANGELOG.md).
 - No authentication, no multipart upload, no range reads, no replication.
 - Fixed-size chunking means inserting bytes near the start of an object re-chunks the rest.
   `Chunker` is the seam for content-defined chunking.

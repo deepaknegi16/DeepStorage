@@ -10,7 +10,20 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-_Nothing yet._
+### Fix: unlink race could lose a freshly written blob — `pending` · 2026-10-24
+
+A correctness fix, found while planning; it had existed since Milestone 1.
+
+- **The defect:** orphaned blobs were unlinked after the metadata lock was released, with no
+  re-check. An upload of identical content could pin the chunk and write its blob in that gap,
+  and the late unlink then removed it, so the upload committed an unreadable object. Reachable
+  from delete, overwrite, a finished download, and a failed upload's unwind.
+- **The fix:** blob writes and unlinks of a hash share a stripe of `ChunkLocks` (writer pins first,
+  then takes the stripe), and the unlink re-checks the new `MetadataStore.isReferenced` under it
+  before deleting.
+- Verified: two latch-driven regression tests force each interleaving and **fail against the
+  previous code** (one with the actual data loss); 213 automated tests (+13), `e2e.sh` 42/42,
+  `durability.sh` 13/13.
 
 ## Delivered
 
@@ -58,19 +71,14 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Fix the unlink race (data loss).** Orphaned blobs are unlinked after the metadata lock is
-   released, with no re-check. A delete that drops a chunk's last reference, interleaved with an
-   upload of the same content that pins the chunk and writes its blob, can unlink the blob the
-   upload is about to commit, leaving an unreadable object. The same window exists on overwrite and
-   when a download releases its pins. Plan: a per-hash striped lock taken by both `blobs.put` and
-   the unlink, with the unlink re-checking that the hash is still unreferenced (committed and
-   pinned) before deleting. Needs a deterministic regression test that forces the interleaving.
-2. **Skip writing a blob that already exists.** Every chunk is currently written and fsynced,
+1. **Skip writing a blob that already exists.** Every chunk is currently written and fsynced,
    duplicates included, which now dominates upload time (a full device flush per 4 MiB on macOS).
-   Only safe once item 1 makes "exists" stable for the duration of the upload.
-3. **Orphan sweep** (roadmap item 3). Reclaim blob files that nothing references, such as those
-   left by a crash mid-upload. Must use the same per-hash protocol as item 1 so it cannot sweep a
-   blob an in-flight upload has pinned.
-4. **Range reads** (roadmap item 4). Nearly free with fixed chunks.
-5. Then the rest of the roadmap in [docs/HLD.md](docs/HLD.md) §8: content-defined chunking,
+   Now safe: the existence check runs under the hash's stripe after the pin, and an unlink cannot
+   run concurrently. It reverses a stated choice — `BlobStore.put` deliberately rewrites so a
+   truncated blob self-heals — so it should come with a size check, not a bare `exists`.
+2. **Orphan sweep** (roadmap item 3). Reclaim blob files that nothing references, such as those
+   left by a crash mid-upload. Uses the same stripe + `isReferenced` protocol as the unlink, so it
+   cannot sweep a blob an in-flight upload has pinned.
+3. **Range reads** (roadmap item 4). Nearly free with fixed chunks.
+4. Then the rest of the roadmap in [docs/HLD.md](docs/HLD.md) §8: content-defined chunking,
    multipart upload, a shared metadata tier, replication, an S3-compatible surface.

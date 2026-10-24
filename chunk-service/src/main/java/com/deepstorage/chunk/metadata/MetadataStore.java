@@ -87,6 +87,15 @@ public interface MetadataStore {
     ListPage list(String prefix, int limit);
 
     /**
+     * Whether anything references {@code hash} right now: a committed object or an in-flight pin.
+     *
+     * <p>The orphan lists the mutators return are stale as soon as they return, because another
+     * thread can pin the hash again before the caller unlinks it. Callers re-check with this,
+     * under a per-hash lock their blob writes also take, immediately before unlinking.
+     */
+    boolean isReferenced(String hash);
+
+    /**
      * Pins one chunk. Used during ingest, once per chunk as it is discovered. In memory only: a
      * pin is visible to other operations at once, but is not persisted and does not survive a
      * restart.

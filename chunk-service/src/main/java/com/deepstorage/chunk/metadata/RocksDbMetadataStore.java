@@ -212,6 +212,16 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
         }
     }
 
+    @Override
+    public boolean isReferenced(String hash) {
+        lock.readLock().lock();
+        try {
+            return pins.count(hash) > 0 || readCount(hash) > 0;   // pins first: no I/O
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
     // --- mutations ----------------------------------------------------------------------------
 
     @Override

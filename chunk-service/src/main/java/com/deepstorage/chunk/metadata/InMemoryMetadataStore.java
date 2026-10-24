@@ -96,6 +96,16 @@ public final class InMemoryMetadataStore implements MetadataStore {
     }
 
     @Override
+    public boolean isReferenced(String hash) {
+        lock.readLock().lock();
+        try {
+            return chunkRefs.containsKey(hash) || pins.count(hash) > 0;
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
     public void retain(String hash) {
         lock.writeLock().lock();
         try {

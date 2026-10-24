@@ -4,9 +4,11 @@ import com.deepstorage.chunk.blob.BlobStore;
 import com.deepstorage.chunk.blob.FileSystemBlobStore;
 import com.deepstorage.chunk.chunk.FixedSizeChunker;
 import com.deepstorage.chunk.metadata.InMemoryMetadataStore;
+import com.deepstorage.chunk.metadata.MetadataStore;
 import com.deepstorage.common.api.ObjectMetadata;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -26,11 +28,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -66,7 +72,11 @@ class ObjectStorageServiceTest {
     }
 
     private byte[] get(String key) throws IOException {
-        try (ObjectReadHandle handle = service.open(key).orElseThrow()) {
+        return get(service, key);
+    }
+
+    private static byte[] get(ObjectStorageService from, String key) throws IOException {
+        try (ObjectReadHandle handle = from.open(key).orElseThrow()) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             handle.writeTo(out);
             return out.toByteArray();
@@ -322,6 +332,205 @@ class ObjectStorageServiceTest {
 
         assertArrayEquals(content, get("live.bin"));
         assertEquals(4, blobCount());
+    }
+
+    /**
+     * An unlink acts on an orphan list that was true when the metadata store produced it and may
+     * be stale by the time the blob is removed: the store's lock is released in between, and an
+     * upload of identical content can pin the hash and write its blob in that gap. Each test here
+     * forces one interleaving with gates rather than timing, so it fails every time if the
+     * protocol is broken.
+     */
+    @Nested
+    @DisplayName("unlink race")
+    class UnlinkRace {
+
+        private static final long WAIT_SECONDS = 5;
+
+        private GatedMetadataStore gatedMetadata;
+        private GatedBlobStore gatedBlobs;
+        private ObjectStorageService raced;
+
+        @BeforeEach
+        void setUpGates() {
+            gatedMetadata = new GatedMetadataStore(metadata);
+            gatedBlobs = new GatedBlobStore(blobs);
+            raced = new ObjectStorageService(new FixedSizeChunker(CHUNK), gatedBlobs, gatedMetadata,
+                    Clock.fixed(NOW, ZoneOffset.UTC));
+        }
+
+        /**
+         * The upload's pin lands before the unlink's re-check: the delete has its orphan list in
+         * hand, then a whole upload of the same content completes, then the delete resumes.
+         */
+        @Test
+        @DisplayName("a chunk re-referenced after it was orphaned is not unlinked")
+        void reReferencedChunkSurvivesALateUnlink() throws Exception {
+            byte[] content = random(CHUNK);
+            raced.ingest("old.bin", "application/octet-stream", new ByteArrayInputStream(content));
+
+            gatedMetadata.pauseAfterNextDelete();
+            Thread deleter = background(() -> raced.delete("old.bin"));
+            assertTrue(gatedMetadata.paused.await(WAIT_SECONDS, TimeUnit.SECONDS),
+                    "the delete should be holding its orphan list");
+
+            raced.ingest("new.bin", "application/octet-stream", new ByteArrayInputStream(content));
+
+            gatedMetadata.resume.countDown();
+            join(deleter);
+            assertArrayEquals(content, get(raced, "new.bin"),
+                    "the late unlink must re-check and keep a blob that is referenced again");
+            assertEquals(1, blobCount());
+        }
+
+        /**
+         * The upload's pin lands after the unlink's re-check: the unlink has decided and is about
+         * to delete, so the upload's blob write must wait for it and recreate the file afterwards.
+         */
+        @Test
+        @DisplayName("a blob write waits for an in-progress unlink of the same hash")
+        void blobWriteWaitsForAnUnlinkThatAlreadyDecided() throws Exception {
+            byte[] content = random(CHUNK);
+            raced.ingest("old.bin", "application/octet-stream", new ByteArrayInputStream(content));
+            String hash = metadata.get("old.bin").orElseThrow().chunkHashes().getFirst();
+
+            gatedBlobs.pauseNextDelete();
+            Thread deleter = background(() -> raced.delete("old.bin"));
+            assertTrue(gatedBlobs.deletePaused.await(WAIT_SECONDS, TimeUnit.SECONDS),
+                    "the unlink should have passed its re-check");
+
+            gatedBlobs.watchPuts();
+            Thread uploader = background(() ->
+                    raced.ingest("new.bin", "application/octet-stream", new ByteArrayInputStream(content)));
+            awaitPinned(hash);
+            assertFalse(gatedBlobs.putEntered.await(300, TimeUnit.MILLISECONDS),
+                    "the blob write must not run while an unlink of the same hash is in progress");
+
+            gatedBlobs.resumeDelete.countDown();
+            join(deleter);
+            join(uploader);
+            assertArrayEquals(content, get(raced, "new.bin"),
+                    "the write after the unlink must have recreated the blob");
+        }
+
+        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        private Thread background(ThrowingRunnable task) {
+            return Thread.ofPlatform().start(() -> {
+                try {
+                    task.run();
+                } catch (Throwable e) {
+                    failure.compareAndSet(null, e);
+                }
+            });
+        }
+
+        private void join(Thread thread) throws InterruptedException {
+            assertTrue(thread.join(java.time.Duration.ofSeconds(WAIT_SECONDS)), "a worker hung");
+            assertNull(failure.get(), () -> "a worker failed: " + failure.get());
+        }
+
+        private void awaitPinned(String hash) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+            while (metadata.refCount(hash) == 0) {
+                assertTrue(System.nanoTime() < deadline, "the upload never pinned its chunk");
+                Thread.sleep(5);
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    /** Delegates everything; can hold a delete just after it returns its orphans. */
+    private static final class GatedMetadataStore implements MetadataStore {
+        private final MetadataStore delegate;
+        private volatile boolean pauseNextDelete;
+        final CountDownLatch paused = new CountDownLatch(1);
+        final CountDownLatch resume = new CountDownLatch(1);
+
+        GatedMetadataStore(MetadataStore delegate) {
+            this.delegate = delegate;
+        }
+
+        void pauseAfterNextDelete() {
+            pauseNextDelete = true;
+        }
+
+        @Override
+        public Optional<DeleteResult> delete(String key) {
+            Optional<DeleteResult> result = delegate.delete(key);
+            if (pauseNextDelete) {
+                pauseNextDelete = false;
+                paused.countDown();
+                awaitOrFail(resume);
+            }
+            return result;
+        }
+
+        @Override public Optional<ObjectMetadata> get(String key) { return delegate.get(key); }
+        @Override public Optional<ObjectMetadata> getAndRetain(String key) { return delegate.getAndRetain(key); }
+        @Override public ListPage list(String prefix, int limit) { return delegate.list(prefix, limit); }
+        @Override public boolean isReferenced(String hash) { return delegate.isReferenced(hash); }
+        @Override public void retain(String hash) { delegate.retain(hash); }
+        @Override public List<String> release(List<String> hashes) { return delegate.release(hashes); }
+        @Override public List<String> commit(ObjectMetadata metadata) { return delegate.commit(metadata); }
+    }
+
+    /** Delegates everything; can hold an unlink before it deletes, and report blob writes. */
+    private static final class GatedBlobStore implements BlobStore {
+        private final BlobStore delegate;
+        private volatile boolean pauseNextDelete;
+        private volatile boolean watchPuts;
+        final CountDownLatch deletePaused = new CountDownLatch(1);
+        final CountDownLatch resumeDelete = new CountDownLatch(1);
+        final CountDownLatch putEntered = new CountDownLatch(1);
+
+        GatedBlobStore(BlobStore delegate) {
+            this.delegate = delegate;
+        }
+
+        void pauseNextDelete() {
+            pauseNextDelete = true;
+        }
+
+        void watchPuts() {
+            watchPuts = true;
+        }
+
+        @Override
+        public void put(String hash, byte[] buf, int off, int len) throws IOException {
+            if (watchPuts) {
+                putEntered.countDown();
+            }
+            delegate.put(hash, buf, off, len);
+        }
+
+        @Override
+        public boolean deleteIfExists(String hash) throws IOException {
+            if (pauseNextDelete) {
+                pauseNextDelete = false;
+                deletePaused.countDown();
+                awaitOrFail(resumeDelete);
+            }
+            return delegate.deleteIfExists(hash);
+        }
+
+        @Override public boolean exists(String hash) { return delegate.exists(hash); }
+        @Override public InputStream openRead(String hash) throws IOException { return delegate.openRead(hash); }
+    }
+
+    private static void awaitOrFail(CountDownLatch latch) {
+        try {
+            if (!latch.await(30, TimeUnit.SECONDS)) {
+                throw new AssertionError("gate was never released");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     /** Throws after {@code failAfter} bytes have been handed out. */

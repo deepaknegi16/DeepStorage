@@ -239,6 +239,18 @@ Counting **occurrences** rather than distinct hashes is what makes a repeated ch
 no special case. Asymmetry is the bug to avoid: increment-per-occurrence with
 decrement-per-distinct leaks blobs forever; the reverse deletes live data.
 
+### 6.4 Unlinks re-check, under a per-hash lock that blob writes share
+
+An orphan list is true when the store returns it and can be stale by the time the blob is
+unlinked, because the store's lock has been released in between. An upload of identical content
+can pin the hash and write its blob in that gap; unlinking on the stale list would then remove a
+blob the upload is about to commit. So blob writes and unlinks of a hash take the same stripe of a
+fixed lock table (`ChunkLocks`), the writer pinning *before* taking it, and the unlink re-checks
+`isReferenced` under it before deleting. A pin that lands before the re-check stops the unlink; one
+that lands after belongs to a writer whose blob write must wait for the stripe, and so recreates
+the file after the delete. The stripe lock is held across file I/O, but only ever contends with
+blob I/O on the same stripe, never with the metadata lock's critical sections.
+
 ### 6.3 One critical section per mutation, no I/O inside it
 
 Object metadata and reference counts must change together or a reader sees a chunk list pointing
@@ -297,7 +309,6 @@ blob fsync, which is written for every chunk — duplicates included — and now
 
 | Limit | Consequence | Resolution |
 |---|---|---|
-| **Unlink race** | A delete, overwrite or finished download unlinks orphans after the lock is released, with no re-check; a concurrent upload of the same content that pinned and wrote the blob in between commits an unreadable object | Per-hash striped lock around `put` and unlink, unlink re-checks the count — next item, ahead of the roadmap |
 | chunk-service single-instance | No storage-tier horizontal scale; enforced by RocksDB's directory lock | Networked metadata service, or key-space sharding |
 | One blob fsync per chunk on ingest, duplicates included | Large uploads pay for durability linearly in chunk count | Skip the write when the blob already exists; group fsyncs per upload |
 | No orphan sweep | A crash between writing a blob and committing its object leaves an unreferenced blob | A pass comparing `blobs/` against the KV — now feasible, since the KV persists |
@@ -314,8 +325,8 @@ blob fsync, which is written for every chunk — duplicates included — and now
 2. ~~**Batch ingest retains**~~ — **done.** Pins live in memory beside the durable committed
    counts, under the same lock; `commit` converts them in the batch that installs the object. One
    metadata fsync per object instead of per chunk.
-   **Next:** fix the unlink race above, then skip writing blobs that already exist; both ahead
-   of item 3. [CHANGELOG.md](../CHANGELOG.md) tracks what each commit delivered and the order.
+   **Next:** skip writing blobs that already exist, ahead of item 3 (the unlink race that
+   blocked it is fixed — §6.4). [CHANGELOG.md](../CHANGELOG.md) tracks what each commit delivered and the order.
 3. **Orphan sweep** — compare `blobs/` against the KV and reclaim what nothing references. Only
    meaningful now that the KV survives a restart.
 4. **Range reads** — nearly free with fixed chunks: `chunkIndex = offset / chunkSize`.
@@ -332,15 +343,15 @@ blob fsync, which is written for every chunk — duplicates included — and now
 
 | Layer | Coverage |
 |---|---|
-| Unit (165 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing |
+| Unit (178 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides |
 | Slice (14) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding |
 | Integration (11) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json |
 | End-to-end (42 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling |
 | Durability (13 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive; a second instance refuses the same root |
 | Load/memory | 2 GiB round trip under a 256 MiB heap |
 
-**200 automated tests plus 55 script checks, all passing.** See [LLD](LLD.md) §11 for the
+**213 automated tests plus 55 script checks, all passing.** See [LLD](LLD.md) §11 for the
 test-by-test breakdown.
 
 The contract suite is the strongest evidence that adding persistence changed nothing observable:
-all 35 behaviours are asserted of the in-memory and RocksDB stores alike.
+all 39 behaviours are asserted of the in-memory and RocksDB stores alike.

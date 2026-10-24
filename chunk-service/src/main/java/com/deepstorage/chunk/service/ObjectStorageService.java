@@ -19,13 +19,18 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Ties chunking, blob storage, and the metadata KV into the object operations.
  *
  * <p>The ordering here is the point of the class. Every mutating path follows the same shape:
  * pin chunks first, do blob I/O second, commit metadata third, and unlink orphaned blobs last,
- * outside any lock. See {@link MetadataStore} for why that order and not another.
+ * outside the metadata lock. See {@link MetadataStore} for why that order and not another.
+ *
+ * <p>Blob writes and unlinks of the same hash are serialised by {@link ChunkLocks}, and an unlink
+ * re-checks the hash is still unreferenced first, because the orphan list it acts on is stale by
+ * the time the metadata lock is released.
  */
 @Service
 public class ObjectStorageService {
@@ -38,6 +43,7 @@ public class ObjectStorageService {
     private final BlobStore blobs;
     private final MetadataStore metadata;
     private final Clock clock;
+    private final ChunkLocks chunkLocks = new ChunkLocks();
 
     public ObjectStorageService(Chunker chunker, BlobStore blobs, MetadataStore metadata, Clock clock) {
         this.chunker = chunker;
@@ -75,7 +81,15 @@ public class ObjectStorageService {
 
                 metadata.retain(hash);      // pin before the blob exists, never after
                 retained.add(hash);
-                blobs.put(hash, buf, off, len);
+                // Pin first, then the stripe: see ChunkLocks for why this order closes the race
+                // with a concurrent unlink of the same hash.
+                ReentrantLock lock = chunkLocks.lockFor(hash);
+                lock.lock();
+                try {
+                    blobs.put(hash, buf, off, len);
+                } finally {
+                    lock.unlock();
+                }
             });
 
             ObjectMetadata stored = new ObjectMetadata(
@@ -144,16 +158,29 @@ public class ObjectStorageService {
     /**
      * Unlinks blobs that no longer have a reference.
      *
+     * <p>{@code orphans} was true when the metadata store returned it and may not be now: another
+     * upload of the same content can have pinned a hash since, and written its blob. So each hash
+     * is re-checked under its stripe, which that upload's blob write also takes, and kept if
+     * anything references it.
+     *
      * <p>A failure here leaks disk space but corrupts nothing: the metadata store has already
      * forgotten the chunk, so no object can reach it. Worth logging, not worth failing an
      * otherwise successful request over.
      */
     private void unlinkOrphans(List<String> orphans) {
         for (String hash : orphans) {
+            ReentrantLock lock = chunkLocks.lockFor(hash);
+            lock.lock();
             try {
+                if (metadata.isReferenced(hash)) {
+                    log.debug("Kept blob {}: re-referenced after it was orphaned", hash);
+                    continue;
+                }
                 blobs.deleteIfExists(hash);
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 log.error("Failed to unlink orphaned blob {}; the space is leaked", hash, e);
+            } finally {
+                lock.unlock();
             }
         }
     }

@@ -369,6 +369,49 @@ abstract class MetadataStoreContractTest {
     }
 
     @Nested
+    @DisplayName("isReferenced")
+    class IsReferenced {
+
+        @Test
+        @DisplayName("is false for a hash nothing has touched")
+        void unknownHash() {
+            assertFalse(store.isReferenced(h("A")));
+        }
+
+        @Test
+        @DisplayName("is true for a pin alone, and false once it is released")
+        void pinAlone() {
+            store.retain(h("A"));
+            assertTrue(store.isReferenced(h("A")));
+
+            store.release(List.of(h("A")));
+            assertFalse(store.isReferenced(h("A")));
+        }
+
+        @Test
+        @DisplayName("is true for a committed reference, and false once the object is deleted")
+        void committedAlone() {
+            ingest("report.bin", h("A"));
+            assertTrue(store.isReferenced(h("A")));
+
+            store.delete("report.bin");
+            assertFalse(store.isReferenced(h("A")));
+        }
+
+        /** The case the unlink re-check exists for: reported orphaned, then pinned again. */
+        @Test
+        @DisplayName("is true again for an orphaned hash that a new upload pins")
+        void orphanedThenPinnedAgain() {
+            ingest("old.bin", h("A"));
+            assertEquals(List.of(h("A")), store.delete("old.bin").orElseThrow().orphans());
+
+            store.retain(h("A"));
+
+            assertTrue(store.isReferenced(h("A")), "the stale orphan list must not be trusted");
+        }
+    }
+
+    @Nested
     @DisplayName("delete")
     class Delete {
 

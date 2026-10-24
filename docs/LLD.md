@@ -410,7 +410,7 @@ try {
         String hash = hex.formatHex(chunkDigest.digest());   // digest() resets
         metadata.retain(hash);        // pin BEFORE the blob exists
         retained.add(hash);
-        blobs.put(hash, buf, off, len);
+        lockFor(hash) { blobs.put(hash, buf, off, len); }   // pin first, THEN the stripe
     });
     ObjectMetadata stored = new ObjectMetadata(key, size,
             hex.formatHex(objectDigest.digest()), contentType, Instant.now(clock), retained);
@@ -422,13 +422,14 @@ try {
 }
 ```
 
-Three things worth naming:
+Four things worth naming:
 
 - **Both digests are locals.** A shared `MessageDigest` field would be mutated by every
   concurrent upload at once, producing hashes belonging to no object in particular. `digest()`
   resets the instance, so the per-chunk digest starts clean each time.
 - **`retain` precedes `blobs.put`.** This is HLD §6.2 in code. The pin is in memory, so it costs
   no I/O, but it is visible to a concurrent delete at once.
+- **The blob write holds the hash's stripe** (`ChunkLocks`), taken *after* the pin. See §8.4.
 - **The unwind is in a `finally`.** Retain-first makes it exact: the chunks written so far are
   pinned, so releasing precisely those pins identifies precisely the blobs to reclaim.
 
@@ -440,10 +441,44 @@ Three things worth naming:
 | `blobs.put` fails | Same path |
 | `commit` throws | Same path — nothing was installed |
 | `unwind` itself throws | Caught and logged at ERROR. It runs while an exception is already propagating; letting a second escape would replace the original cause |
-| `unlinkOrphans` fails | Logged at ERROR, request still succeeds. Metadata has already forgotten the chunk, so nothing can reach it — this leaks disk space but corrupts nothing |
+| `unlinkOrphans` fails (including the re-check) | Logged at ERROR, request still succeeds. Metadata has already forgotten the chunk, so nothing can reach it — this leaks disk space but corrupts nothing |
 
 **Tests:** `failedUploadLeavesNothingBehind`, `failedOverwriteLeavesPreviousVersionIntact`,
 `failedUploadSharingChunksWithALiveObject` (the unwind must drop only its *own* references).
+
+### 8.4 Unlinking orphans — re-check under the stripe
+
+```java
+for (String hash : orphans) {
+    lockFor(hash) {
+        if (metadata.isReferenced(hash)) continue;   // the list is stale: pinned again since
+        blobs.deleteIfExists(hash);
+    }
+}
+```
+
+Every path that reclaims space — overwrite, delete, a download's `close`, an upload's unwind —
+goes through this. The orphan list was computed under the metadata lock and is stale as soon as
+that lock is released. The two interleavings that matter:
+
+| Upload's pin lands… | Unlink sees | Upload's blob write | Outcome |
+|---|---|---|---|
+| before the re-check | referenced, skips the delete | before or after, either is fine | blob kept |
+| after the re-check | unreferenced, deletes | must wait for the stripe, so runs after the delete | blob recreated |
+
+Readers take no stripe: they pin chunks of a committed object, whose committed reference already
+fails the re-check. Lock order is stripe → metadata lock; the metadata store never takes a stripe.
+
+`ChunkLocks` is 256 `ReentrantLock`s indexed by the hash's mixed `hashCode`, so the table is
+fixed-size and needs no cleanup. Distinct hashes sharing a stripe only serialise each other's blob
+I/O. Two concurrent uploads of identical content now serialise their writes of each shared chunk —
+which the planned skip-if-exists optimisation turns into a cheap check for the second one.
+
+**Tests:** `reReferencedChunkSurvivesALateUnlink` holds a delete after it has its orphan list,
+runs a whole upload of the same content, then lets the delete finish; `blobWriteWaitsForAnUnlinkThatAlreadyDecided`
+holds an unlink after its re-check and asserts the upload's blob write does not run until it is
+released. Both use latches, not sleeps, to force the interleaving, and both fail against the
+previous code — the first with the exact data loss (`NoSuchFileException` reading the new object).
 
 ### 8.3 Reads — `ObjectReadHandle`
 
@@ -603,13 +638,14 @@ clearer and free of the converter's length quirk.
 | `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
 | `FileSystemBlobStoreTest` | 11 | Fan-out path, offset/length slicing, idempotent `put`, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
-| `MetadataStoreContractTest` | 35 **× 2 stores** | **Overwrite orphan set**, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
+| `MetadataStoreContractTest` | 39 **× 2 stores** | **Overwrite orphan set**, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
 | `RocksDbMetadataStoreTest.Persistence` | 10 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock |
 | `MetadataCodecTest` | 25 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records |
-| `ObjectStorageServiceTest` | 17 | Real chunker + blob store + KV together: round trip, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios |
+| `ObjectStorageServiceTest` | 19 | Real chunker + blob store + KV together: round trip, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides** |
+| `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
 | `InternalObjectControllerIntegrationTest` | 11 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys |
 | `ObjectControllerTest` | 14 | Routing, key capture, HEAD not downloading, route precedence, error forwarding |
-| **Total automated** | **200** | |
+| **Total automated** | **213** | |
 | `scripts/e2e.sh` | 42 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling |
 | `scripts/durability.sh` | 13 checks | Restarts chunk-service; asserts recovery and that a second instance refuses the same root |
 
