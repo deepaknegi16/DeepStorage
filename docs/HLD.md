@@ -297,6 +297,7 @@ blob fsync, which is written for every chunk — duplicates included — and now
 
 | Limit | Consequence | Resolution |
 |---|---|---|
+| **Unlink race** | A delete, overwrite or finished download unlinks orphans after the lock is released, with no re-check; a concurrent upload of the same content that pinned and wrote the blob in between commits an unreadable object | Per-hash striped lock around `put` and unlink, unlink re-checks the count — next item, ahead of the roadmap |
 | chunk-service single-instance | No storage-tier horizontal scale; enforced by RocksDB's directory lock | Networked metadata service, or key-space sharding |
 | One blob fsync per chunk on ingest, duplicates included | Large uploads pay for durability linearly in chunk count | Skip the write when the blob already exists; group fsyncs per upload |
 | No orphan sweep | A crash between writing a blob and committing its object leaves an unreferenced blob | A pass comparing `blobs/` against the KV — now feasible, since the KV persists |
@@ -313,6 +314,8 @@ blob fsync, which is written for every chunk — duplicates included — and now
 2. ~~**Batch ingest retains**~~ — **done.** Pins live in memory beside the durable committed
    counts, under the same lock; `commit` converts them in the batch that installs the object. One
    metadata fsync per object instead of per chunk.
+   **Next:** fix the unlink race above, then skip writing blobs that already exist; both ahead
+   of item 3. [CHANGELOG.md](../CHANGELOG.md) tracks what each commit delivered and the order.
 3. **Orphan sweep** — compare `blobs/` against the KV and reclaim what nothing references. Only
    meaningful now that the KV survives a restart.
 4. **Range reads** — nearly free with fixed chunks: `chunkIndex = offset / chunkSize`.
