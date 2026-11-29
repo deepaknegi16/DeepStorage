@@ -419,6 +419,41 @@ class ObjectStorageServiceTest {
                     "the write after the unlink must have recreated the blob");
         }
 
+        /**
+         * The sweep unlinks through the same stripe and re-check, so the same interleaving must be
+         * safe when the unlink is the sweep's: an upload of the swept content waits, then
+         * recreates the blob.
+         */
+        @Test
+        @DisplayName("a sweep's unlink is excluded from a concurrent write of the same blob")
+        void sweepUnlinkWaitsForNoOneAndBlocksTheWrite() throws Exception {
+            byte[] content = random(CHUNK);
+            raced.ingest("anchor.bin", "application/octet-stream", new ByteArrayInputStream(random(CHUNK + 1)));
+            String hash = sha256Hex(content);
+            blobs.put(hash, content, 0, content.length);   // a blob a crashed upload left behind
+
+            OrphanSweeper sweeper = new OrphanSweeper(raced, gatedBlobs, metadata,
+                    Clock.fixed(NOW, ZoneOffset.UTC), true, java.time.Duration.ofMinutes(15));
+            gatedBlobs.pauseNextDelete();
+            AtomicReference<SweepReport> report = new AtomicReference<>();
+            Thread sweeping = background(() -> report.set(sweeper.sweep()));
+            assertTrue(gatedBlobs.deletePaused.await(WAIT_SECONDS, TimeUnit.SECONDS),
+                    "the sweep should have passed its re-check for the orphan");
+
+            gatedBlobs.watchPuts();
+            Thread uploader = background(() ->
+                    raced.ingest("new.bin", "application/octet-stream", new ByteArrayInputStream(content)));
+            awaitPinned(hash);
+            assertFalse(gatedBlobs.putEntered.await(300, TimeUnit.MILLISECONDS),
+                    "the blob write must wait for the sweep's unlink");
+
+            gatedBlobs.resumeDelete.countDown();
+            join(sweeping);
+            join(uploader);
+            assertEquals(1, report.get().blobsReclaimed());
+            assertArrayEquals(content, get(raced, "new.bin"), "the upload must have recreated the swept blob");
+        }
+
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
         private Thread background(ThrowingRunnable task) {
@@ -526,6 +561,10 @@ class ObjectStorageServiceTest {
 
         @Override public boolean exists(String hash) { return delegate.exists(hash); }
         @Override public InputStream openRead(String hash) throws IOException { return delegate.openRead(hash); }
+        @Override public Stream<String> hashes() throws IOException { return delegate.hashes(); }
+        @Override public int deleteStagingOlderThan(Instant cutoff) throws IOException {
+            return delegate.deleteStagingOlderThan(cutoff);
+        }
     }
 
     private static void awaitOrFail(CountDownLatch latch) {

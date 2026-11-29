@@ -10,7 +10,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Instant;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 /**
  * Stores each chunk as one file at {@code <root>/blobs/ab/cd/<hex>}.
@@ -107,6 +109,43 @@ public final class FileSystemBlobStore implements BlobStore {
     @Override
     public boolean deleteIfExists(String hash) throws IOException {
         return Files.deleteIfExists(pathFor(hash));
+    }
+
+    @Override
+    public Stream<String> hashes() throws IOException {
+        return Files.walk(blobsDir)
+                .filter(Files::isRegularFile)
+                .filter(this::isWellPlacedBlob)
+                .map(path -> path.getFileName().toString());
+    }
+
+    /** A file named like a hash and sitting at the fan-out path that hash maps to. */
+    private boolean isWellPlacedBlob(Path file) {
+        String name = file.getFileName().toString();
+        try {
+            return pathFor(name).equals(file);
+        } catch (IllegalArgumentException e) {
+            return false;   // not a hash: leave it alone
+        }
+    }
+
+    @Override
+    public int deleteStagingOlderThan(Instant cutoff) throws IOException {
+        int removed = 0;
+        try (Stream<Path> staged = Files.list(tmpDir)) {
+            for (Path file : (Iterable<Path>) staged::iterator) {
+                try {
+                    if (Files.isRegularFile(file)
+                            && Files.getLastModifiedTime(file).toInstant().isBefore(cutoff)
+                            && Files.deleteIfExists(file)) {
+                        removed++;
+                    }
+                } catch (java.nio.file.NoSuchFileException e) {
+                    // Renamed into place or removed between the listing and now: nothing to do.
+                }
+            }
+        }
+        return removed;
     }
 
     /** Visible for tests: where a given hash lives on disk. */

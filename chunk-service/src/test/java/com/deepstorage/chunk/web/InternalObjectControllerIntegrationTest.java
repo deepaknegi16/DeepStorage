@@ -350,4 +350,35 @@ class InternalObjectControllerIntegrationTest {
         assertEquals(expected.length, actual.length, message + ": length");
         assertEquals(sha256Hex(expected), sha256Hex(actual), message + ": digest");
     }
+
+    /**
+     * The on-demand sweep over real HTTP: plants a blob as a crash would leave it, with no object
+     * referencing it, and checks the endpoint reclaims it without touching a live object.
+     */
+    @Test
+    @DisplayName("POST /internal/maintenance/sweep reclaims a stranded blob and reports it")
+    void sweepEndpointReclaimsStrandedBlob() throws Exception {
+        byte[] live = new byte[CHUNK + 1];
+        new Random(7).nextBytes(live);
+        assertEquals(201, putFixedLength("sweep/live.bin", live, null).statusCode());
+
+        byte[] strandedContent = "stranded by a crash".getBytes(StandardCharsets.UTF_8);
+        String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(strandedContent));
+        Path stranded = storageRoot.resolve("blobs").resolve(hash.substring(0, 2))
+                .resolve(hash.substring(2, 4)).resolve(hash);
+        Files.createDirectories(stranded.getParent());
+        Files.write(stranded, strandedContent);
+
+        HttpResponse<String> response = http.send(HttpRequest.newBuilder(
+                        URI.create("http://localhost:" + port + "/internal/maintenance/sweep"))
+                .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("\"status\":\"COMPLETED\""), response.body());
+        assertFalse(Files.exists(stranded), "the stranded blob should be reclaimed");
+        assertEquals(200, get("sweep/live.bin").statusCode());
+
+        // The storage root is shared by every test in this class, and others count blobs.
+        assertEquals(204, delete("sweep/live.bin").statusCode());
+    }
 }

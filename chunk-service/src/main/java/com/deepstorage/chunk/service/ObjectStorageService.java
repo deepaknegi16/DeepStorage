@@ -174,19 +174,37 @@ public class ObjectStorageService {
      */
     private void unlinkOrphans(List<String> orphans) {
         for (String hash : orphans) {
-            ReentrantLock lock = chunkLocks.lockFor(hash);
-            lock.lock();
             try {
-                if (metadata.isReferenced(hash)) {
+                if (!reclaimIfUnreferenced(hash)) {
                     log.debug("Kept blob {}: re-referenced after it was orphaned", hash);
-                    continue;
                 }
-                blobs.deleteIfExists(hash);
             } catch (IOException | RuntimeException e) {
                 log.error("Failed to unlink orphaned blob {}; the space is leaked", hash, e);
-            } finally {
-                lock.unlock();
             }
+        }
+    }
+
+    /**
+     * Unlinks {@code hash}'s blob if, checked under its stripe, nothing references it.
+     *
+     * <p>The only way a blob is ever deleted. Every caller &mdash; the unlink after a mutation and
+     * the orphan sweep alike &mdash; goes through here, so the protocol in {@link ChunkLocks} holds
+     * for all of them.
+     *
+     * @return true if the blob was unreferenced (and is now gone, if it existed); false if it is
+     *         referenced and was kept
+     */
+    public boolean reclaimIfUnreferenced(String hash) throws IOException {
+        ReentrantLock lock = chunkLocks.lockFor(hash);
+        lock.lock();
+        try {
+            if (metadata.isReferenced(hash)) {
+                return false;
+            }
+            blobs.deleteIfExists(hash);
+            return true;
+        } finally {
+            lock.unlock();
         }
     }
 

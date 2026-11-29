@@ -7,6 +7,8 @@ import com.deepstorage.chunk.chunk.FixedSizeChunker;
 import com.deepstorage.chunk.metadata.InMemoryMetadataStore;
 import com.deepstorage.chunk.metadata.MetadataStore;
 import com.deepstorage.chunk.metadata.RocksDbMetadataStore;
+import com.deepstorage.chunk.service.ObjectStorageService;
+import com.deepstorage.chunk.service.OrphanSweeper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
@@ -50,6 +52,22 @@ public class StorageConfig {
                 yield new InMemoryMetadataStore();
             }
         };
+    }
+
+    /**
+     * The orphan sweep. Built disabled for the in-memory engine whatever the configuration says:
+     * after a restart that store knows no objects, so the sweep would see every blob as an orphan
+     * and delete all of them.
+     */
+    @Bean
+    OrphanSweeper orphanSweeper(ObjectStorageService storage, BlobStore blobs, MetadataStore metadataStore,
+                                Clock clock, MetadataProperties metadata, SweepProperties sweep) {
+        boolean enabled = sweep.enabled();
+        if (enabled && metadata.engine() == MetadataProperties.Engine.MEMORY) {
+            log.warn("Orphan sweep disabled: it cannot run safely against the in-memory metadata store");
+            enabled = false;
+        }
+        return new OrphanSweeper(storage, blobs, metadataStore, clock, enabled, sweep.stagingGrace());
     }
 
     @Bean

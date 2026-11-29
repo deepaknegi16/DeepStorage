@@ -313,7 +313,8 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 | chunk-service single-instance | No storage-tier horizontal scale; enforced by RocksDB's directory lock | Networked metadata service, or key-space sharding |
 | One blob fsync per new chunk | Uploads of new content pay for durability linearly in distinct new chunks | Group an upload's blob fsyncs |
 | No content verification of stored blobs | Bit rot in a blob is not detected; only truncation is, and only when the content is uploaded again | Verify the chunk hash on read |
-| No orphan sweep | A crash between writing a blob and committing its object leaves an unreferenced blob | A pass comparing `blobs/` against the KV — now feasible, since the KV persists |
+| Crash leftovers wait for the sweep | A crash between writing a blob and committing its object leaves the blob on disk until the next orphan sweep (hourly by default) | Run the sweep on demand; it is idempotent and safe under load |
+| No dangling-reference check | Metadata pointing at a missing blob (e.g. a lost directory entry, §8) is found only when the object is read | A scan of committed chunk lists against `blobs/`, reporting rather than repairing |
 | No parent-directory fsync | A crash right after a blob's atomic rename can lose the directory entry | Java exposes no portable primitive; needs a JNI or external call |
 | Fixed-size chunking | Inserting bytes near the start re-chunks the rest | Content-defined chunking behind `Chunker` |
 | No auth | Anyone reachable can read and write | Gateway auth at data-service |
@@ -329,8 +330,10 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
    metadata fsync per object instead of per chunk.
    Since then, the unlink race is fixed (§6.4) and intact blobs are no longer rewritten.
    [CHANGELOG.md](../CHANGELOG.md) tracks what each commit delivered and the order.
-3. **Orphan sweep** — compare `blobs/` against the KV and reclaim what nothing references. Only
-   meaningful now that the KV survives a restart.
+3. ~~**Orphan sweep**~~ — **done.** `OrphanSweeper` walks `blobs/` and reclaims every blob that
+   is neither committed nor pinned, through the same stripe and re-check every unlink uses, plus
+   stale staging files. Scheduled and on demand; refuses to run against the in-memory engine or
+   against empty metadata with blobs on disk.
 4. **Range reads** — nearly free with fixed chunks: `chunkIndex = offset / chunkSize`.
 5. **Content-defined chunking** — a rolling-hash `Chunker` so edits only re-chunk locally.
 6. **Multipart upload** — required for very large objects over unreliable links.
@@ -345,14 +348,14 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 
 | Layer | Coverage |
 |---|---|
-| Unit (180 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired |
+| Unit (193 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired; the orphan sweep's reclaim, keep and refuse decisions |
 | Slice (14) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding |
 | Integration (11) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json |
 | End-to-end (42 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling |
-| Durability (13 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive; a second instance refuses the same root |
+| Durability (21 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive; **`kill -9` mid-upload, restart, and the sweep reclaims exactly the stranded blobs**; a second instance refuses the same root |
 | Load/memory | 2 GiB round trip under a 256 MiB heap |
 
-**215 automated tests plus 55 script checks, all passing.** See [LLD](LLD.md) §11 for the
+**228 automated tests plus 63 script checks, all passing.** See [LLD](LLD.md) §11 for the
 test-by-test breakdown.
 
 The contract suite is the strongest evidence that adding persistence changed nothing observable:

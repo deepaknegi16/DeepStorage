@@ -29,7 +29,7 @@ etag()   { curl -sS -I "$EDGE/objects/$1" | tr -d '\r' | grep -i '^etag:' | sed 
 objects(){ curl -sS "$EDGE/objects?limit=200" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["objects"]))'; }
 
 start_chunk() {
-  nohup java -jar "$JAR" --deepstorage.storage.root="$ROOT" --server.port=$PORT >>"$LOG" 2>&1 &
+  nohup java -jar "$JAR" --deepstorage.storage.root="$ROOT" --server.port=$PORT "$@" >>"$LOG" 2>&1 &
   for _ in $(seq 1 120); do
     grep -q 'Started ChunkServiceApplication' "$LOG" && return 0
     grep -q 'APPLICATION FAILED TO START' "$LOG" && { tail -20 "$LOG"; return 1; }
@@ -79,6 +79,36 @@ curl -sS -o "$W/out2.bin" "$EDGE/objects/copies/same.bin"
 check "the remaining object is intact" "$(digest "$W/out2.bin")" "$(digest "$W/in.bin")"
 curl -sS -o /dev/null -X DELETE "$EDGE/objects/copies/same.bin"
 check "deleting the last sharer reclaims every blob" "$(blobs)" 0
+
+section "a crash mid-upload leaves nothing the sweep cannot reclaim"
+# The case the orphan sweep exists for: chunk-service is killed outright while an upload is
+# writing blobs, so they land on disk and nothing ever commits or releases them.
+dd if=/dev/urandom of="$W/live.bin" bs=1m count=5 status=none
+curl -sS -o /dev/null -X PUT -T "$W/live.bin" -H 'Content-Type: application/octet-stream' \
+     -H 'Expect:' "$EDGE/objects/live.bin"
+baseline=$(blobs)
+dd if=/dev/urandom of="$W/big.bin" bs=1m count=512 status=none
+curl -sS -o /dev/null -X PUT -T "$W/big.bin" -H 'Content-Type: application/octet-stream' \
+     -H 'Expect:' "$EDGE/objects/interrupted.bin" 2>/dev/null &
+uploader=$!
+for _ in $(seq 1 200); do [ "$(blobs)" -ge $((baseline + 3)) ] && break; sleep 0.05; done
+pkill -9 -f "$(basename "$JAR")"; wait "$uploader" 2>/dev/null; sleep 1
+stranded=$(( $(blobs) - baseline ))
+check "the kill stranded blobs on disk" "$([ "$stranded" -gt 0 ] && echo yes || echo no)" yes
+# A zero staging grace so the crash's staging files count as stale; nothing else is writing.
+: > "$LOG"
+start_chunk --deepstorage.sweep.staging-grace=0s || { echo "chunk-service failed to restart"; exit 1; }
+check "the interrupted upload was never committed" \
+      "$(curl -sS -o /dev/null -w '%{http_code}' -I "$EDGE/objects/interrupted.bin")" 404
+report=$(curl -sS -X POST "http://localhost:$PORT/internal/maintenance/sweep")
+check "the sweep completes"                 "$(echo "$report" | python3 -c 'import sys,json;print(json.load(sys.stdin)["status"])')" COMPLETED
+check "it reclaims exactly the stranded blobs" "$(echo "$report" | python3 -c 'import sys,json;print(json.load(sys.stdin)["blobsReclaimed"])')" "$stranded"
+check "blobs are back to the live baseline" "$(blobs)" "$baseline"
+check "no staging files remain"             "$(find "$ROOT/tmp" -type f | wc -l | tr -d ' ')" 0
+curl -sS -o "$W/live.out" "$EDGE/objects/live.bin"
+check "the live object is untouched"        "$(digest "$W/live.out")" "$(digest "$W/live.bin")"
+check "a second sweep finds nothing" \
+      "$(curl -sS -X POST "http://localhost:$PORT/internal/maintenance/sweep" | python3 -c 'import sys,json;print(json.load(sys.stdin)["blobsReclaimed"])')" 0
 
 section "a second instance cannot share the storage root"
 # RocksDB holds an exclusive directory lock, which is what makes the single-instance

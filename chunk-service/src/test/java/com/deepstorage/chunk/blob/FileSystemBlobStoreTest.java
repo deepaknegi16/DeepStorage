@@ -11,6 +11,8 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -127,6 +129,51 @@ class FileSystemBlobStoreTest {
             assertArrayEquals(content, in.readAllBytes());
         }
         assertNoTempFilesLeft();
+    }
+
+    @Test
+    @DisplayName("hashes lists every stored blob")
+    void listsStoredHashes() throws IOException {
+        store.put(HASH_A, new byte[] {1}, 0, 1);
+        store.put(HASH_B, new byte[] {2}, 0, 1);
+
+        try (Stream<String> hashes = store.hashes()) {
+            assertEquals(java.util.Set.of(HASH_A, HASH_B), hashes.collect(java.util.stream.Collectors.toSet()));
+        }
+    }
+
+    /**
+     * The sweep deletes whatever this reports as unreferenced, so anything that is not
+     * unambiguously a blob must not be reported: a note an operator left, a file copied into the
+     * wrong fan-out directory.
+     */
+    @Test
+    @DisplayName("hashes ignores files that are not exactly where a blob belongs")
+    void ignoresStrayAndMisplacedFiles() throws IOException {
+        store.put(HASH_A, new byte[] {1}, 0, 1);
+        Files.writeString(store.blobsDir().resolve("README.txt"), "not a blob");
+        Path wrongDir = store.blobsDir().resolve("00").resolve("00");
+        Files.createDirectories(wrongDir);
+        Files.write(wrongDir.resolve(HASH_B), new byte[] {2});   // a valid name in the wrong place
+
+        try (Stream<String> hashes = store.hashes()) {
+            assertEquals(List.of(HASH_A), hashes.toList());
+        }
+    }
+
+    @Test
+    @DisplayName("stale staging files are removed; recent ones, possibly in flight, are kept")
+    void removesOnlyStaleStagingFiles() throws IOException {
+        Instant now = Instant.parse("2026-11-29T12:00:00Z");
+        Path stale = Files.writeString(store.tmpDir().resolve(HASH_A + ".crashed.tmp"), "partial");
+        Path fresh = Files.writeString(store.tmpDir().resolve(HASH_B + ".inflight.tmp"), "partial");
+        Files.setLastModifiedTime(stale, FileTime.from(now.minusSeconds(3600)));
+        Files.setLastModifiedTime(fresh, FileTime.from(now.minusSeconds(60)));
+
+        assertEquals(1, store.deleteStagingOlderThan(now.minusSeconds(900)));
+
+        assertFalse(Files.exists(stale));
+        assertTrue(Files.exists(fresh));
     }
 
     private static Object fileKey(Path path) throws IOException {

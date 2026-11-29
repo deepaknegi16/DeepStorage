@@ -2,6 +2,8 @@ package com.deepstorage.chunk.blob;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Instant;
+import java.util.stream.Stream;
 
 /**
  * Content-addressed chunk storage. The seam for replacing local files with a distributed or
@@ -38,4 +40,24 @@ public interface BlobStore {
 
     /** @return true if a blob was removed, false if it was already gone */
     boolean deleteIfExists(String hash) throws IOException;
+
+    /**
+     * Every stored blob's hash, for the orphan sweep. Weakly consistent: blobs written or deleted
+     * during the scan may or may not appear. Only files that are exactly where a blob of their
+     * name belongs are reported, so a stray file in the blob tree is never mistaken for a blob.
+     *
+     * <p>The caller must close the stream.
+     */
+    Stream<String> hashes() throws IOException;
+
+    /**
+     * Removes staging files last modified before {@code cutoff}, left behind by a crash mid-write.
+     *
+     * <p>A staging file younger than the cutoff may belong to a write in progress. Removing one of
+     * those cannot corrupt anything &mdash; its rename would fail and that upload would error &mdash;
+     * but it would fail a request for nothing, which is what the cutoff prevents.
+     *
+     * @return how many staging files were removed
+     */
+    int deleteStagingOlderThan(Instant cutoff) throws IOException;
 }

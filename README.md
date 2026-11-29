@@ -76,6 +76,9 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 | `deepstorage.metadata.engine` | `rocksdb` | chunk-service: `rocksdb` (persistent) or `memory` (lost on restart) |
 | `deepstorage.metadata.directory` | `<storage root>/metadata` | chunk-service |
 | `deepstorage.metadata.sync-writes` | `true` | chunk-service: fsync each metadata write before acknowledging it |
+| `deepstorage.sweep.enabled` | `true` | chunk-service: periodic orphan sweep (never runs with the in-memory engine) |
+| `deepstorage.sweep.interval` / `initial-delay` | `1h` / `5m` | chunk-service: delay between sweeps, and before the first |
+| `deepstorage.sweep.staging-grace` | `15m` | chunk-service: staging files younger than this may belong to a write in progress |
 | `deepstorage.chunk-service.base-url` | `http://localhost:8081` | data-service |
 | `server.tomcat.threads.max` | `32` (chunk-service) | One chunk-size buffer per in-flight upload thread, so worst-case upload buffers are `threads.max × chunk-size` |
 
@@ -84,7 +87,7 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 ```bash
 ./mvnw verify                      # 185 unit, slice, and integration tests
 scripts/e2e.sh                     # 42 checks against two running services
-scripts/durability.sh              # 13 checks: metadata survives a chunk-service restart
+scripts/durability.sh              # 21 checks: metadata survives a restart; a kill -9 mid-upload is swept clean
 ```
 
 `scripts/durability.sh` restarts chunk-service mid-run, so unlike the others it manages that
@@ -183,9 +186,11 @@ chunk 7 after `Content-Length` had already been sent.
   freely.
 - **Every new blob is fsynced on its own**, so uploading new content pays for durability
   linearly in its number of distinct new chunks. Duplicates and metadata cost no extra fsync.
-- **There is no orphan sweep.** A crash between writing a blob and committing its object leaves
-  an unreferenced blob behind (but no stray reference count — pins are not persisted). The window is now small — before persistence, *every* blob was
-  orphaned by a restart — but reclaiming it still needs a pass comparing `blobs/` against the KV.
+- **Orphans from a crash are reclaimed by a sweep, not immediately.** A crash between writing a
+  blob and committing its object leaves the blob on disk until the next orphan sweep (hourly by
+  default, or `POST /internal/maintenance/sweep` on chunk-service). The sweep refuses to run if
+  the metadata store is empty while blobs exist, since that usually means a misconfigured metadata
+  directory; such blobs need removing by hand.
 - No authentication, no multipart upload, no range reads, no replication.
 - Fixed-size chunking means inserting bytes near the start of an object re-chunks the rest.
   `Chunker` is the seam for content-defined chunking.

@@ -33,6 +33,15 @@ deepstorage:
     # this the whole write path is durable before the response is sent. Turning it off trades
     # that for throughput and lets a machine crash lose recently acknowledged objects.
     sync-writes: true
+  sweep:
+    # Reclaims blobs nothing references (left by a crash mid-upload, or a failed unlink) and stale
+    # staging files. Never runs against the in-memory metadata engine. Also on demand:
+    # POST /internal/maintenance/sweep
+    enabled: true
+    initial-delay: 5m
+    interval: 1h
+    # A staging file younger than this may belong to a write in progress.
+    staging-grace: 15m
 
 logging:
   level:

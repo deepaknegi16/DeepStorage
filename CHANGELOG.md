@@ -10,7 +10,24 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Skip rewriting blobs that are already stored — `pending` · 2026-11-29
+### Orphan sweep — `pending` · 2026-11-29
+
+Roadmap item 3.
+
+- `OrphanSweeper` walks the blob tree and reclaims every blob that is neither committed nor
+  pinned, plus staging files older than `staging-grace` (15 min). Runs hourly (after a 5 min
+  initial delay) and on demand via `POST /internal/maintenance/sweep`, which returns a JSON report.
+- Safe under load: every deletion now goes through one method, `reclaimIfUnreferenced`, the stripe
+  and re-check from the unlink race fix, so an upload of the same content is never harmed.
+- Refuses to run where its answer could be catastrophically wrong: never with the in-memory
+  engine, and not when metadata is empty but blobs exist (usually a misconfigured metadata
+  directory). Only files that are named and placed exactly like blobs are ever candidates.
+- One sweep at a time; a concurrent request is skipped with a reason.
+- Verified: 228 automated tests (+13); `durability.sh` now kills chunk-service with `kill -9`
+  during a 512 MiB upload, restarts it, and asserts the sweep reclaims exactly the stranded blobs
+  and leaves the live object intact — 21/21 on three runs; `e2e.sh` 42/42.
+
+### Skip rewriting blobs that are already stored — `c803dd0` · 2026-11-29
 
 - `BlobStore.put` checks the target first and skips the write when a blob of the expected length
   already exists, returning whether it wrote. Duplicate content now costs a `stat` instead of a
@@ -86,13 +103,13 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Orphan sweep** (roadmap item 3). Reclaim blob files that nothing references, such as those
-   left by a crash mid-upload. Uses the same stripe + `isReferenced` protocol as the unlink, so it
-   cannot sweep a blob an in-flight upload has pinned.
-2. **Range reads** (roadmap item 4). Nearly free with fixed chunks.
-3. **Verify chunk hashes on read.** The write path now catches only truncation; bit rot in a
+1. **Range reads** (roadmap item 4). Nearly free with fixed chunks.
+2. **Verify chunk hashes on read.** The write path now catches only truncation; bit rot in a
    stored blob goes undetected. The read path already streams every byte, so hashing there is
    cheap, though a mismatch after `Content-Length` is sent can only abort the response.
+3. **Dangling-reference check.** The reverse of the sweep: committed chunk lists pointing at blobs
+   that are missing (the parent-directory fsync gap can cause this). Report, not repair — there
+   is nothing to repair it from until replication exists.
 4. **Re-baseline resident memory.** The README's "23 MiB per process" no longer reproduces: on
    2026-11-29 *both* this build and the previous one sat at 200–300 MiB RSS (within the 256 MiB
    heap cap, no OOM) on the same workload that measured 32 MiB on 2026-10-24. The environment

@@ -38,7 +38,7 @@ DeepStorage/
 │       └── web/                  ObjectController, ApiExceptionHandler
 └── scripts/
     ├── e2e.sh                    42 checks against two running services
-    └── durability.sh             13 checks; restarts chunk-service itself
+    └── durability.sh             21 checks; restarts and kills chunk-service itself
 ```
 
 `common` declares no `spring-boot-maven-plugin`; the parent holds it only in
@@ -487,6 +487,46 @@ holds an unlink after its re-check and asserts the upload's blob write does not 
 released. Both use latches, not sleeps, to force the interleaving, and both fail against the
 previous code — the first with the exact data loss (`NoSuchFileException` reading the new object).
 
+### 8.5 Orphan sweep — `OrphanSweeper`
+
+Reclamation is synchronous on delete and overwrite, so normally there is nothing to sweep. The
+sweep catches what that path misses: blobs written by an upload that crashed before committing,
+and unlinks that failed and were logged. Since pins are not persisted (§6), a crash strands only
+files, never a count, which is what makes them findable by comparing disk against metadata.
+
+```java
+if (metadata is empty && any blob exists) return SKIPPED;           // misconfiguration guard
+for (String hash : blobs.hashes()) {                                 // only well-placed blob files
+    if (metadata.isReferenced(hash) || !storage.reclaimIfUnreferenced(hash)) kept++;
+    else reclaimed++;
+}
+blobs.deleteStagingOlderThan(start - stagingGrace);
+```
+
+- **One deletion path.** `reclaimIfUnreferenced` is the stripe + re-check from §8.4, extracted;
+  the post-mutation unlink and the sweep both call it. The unlocked `isReferenced` first is only
+  a fast path for live blobs, which are the overwhelming majority.
+- **It trusts metadata absolutely, so it refuses when metadata may be wrong.** The in-memory engine
+  forgets every object on restart, so `StorageConfig` builds the sweeper disabled for it whatever
+  the configuration says. And a RocksDB directory that points somewhere new opens as an empty
+  store; empty metadata with blobs on disk is refused with a WARN rather than treated as "every
+  blob is an orphan".
+- **Only blobs are candidates.** `hashes()` reports a file only if its name is a valid hash *and*
+  `pathFor(name)` is exactly where it sits, so a stray file in the blob tree is never deleted.
+- **Staging grace.** A staging file younger than `staging-grace` (15 min) may be a write in
+  progress. Removing one would not corrupt anything — its rename would fail and that upload would
+  error — but it would fail a request for nothing.
+- **One at a time.** An `AtomicBoolean` makes a concurrent request return `SKIPPED` ("another
+  sweep is in progress") rather than queue or run alongside.
+- **Triggers.** `@Scheduled` (initial delay 5 min, then 1 h after each run ends) and
+  `POST /internal/maintenance/sweep`, which returns the `SweepReport` as JSON, always `200`.
+
+**Tests:** `OrphanSweeperTest` (reclaim, keep a pinned in-flight blob, idempotence, staging
+grace, the empty-metadata refusal, disabled, single-flight); `sweepUnlinkWaitsForNoOneAndBlocksTheWrite`
+forces the sweep's unlink against a concurrent upload of the same content; the endpoint is driven
+over HTTP in the integration test; and `durability.sh` kills chunk-service with `kill -9` during a
+512 MiB upload, restarts it, and asserts the sweep reclaims exactly the stranded blobs.
+
 ### 8.3 Reads — `ObjectReadHandle`
 
 ```java
@@ -644,17 +684,18 @@ clearer and free of the converter's length quirk.
 |---|---|---|
 | `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
-| `FileSystemBlobStoreTest` | 13 | Fan-out path, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
+| `FileSystemBlobStoreTest` | 16 | Fan-out path, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
 | `MetadataStoreContractTest` | 39 **× 2 stores** | **Overwrite orphan set**, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
 | `RocksDbMetadataStoreTest.Persistence` | 10 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock |
 | `MetadataCodecTest` | 25 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records |
-| `ObjectStorageServiceTest` | 19 | Real chunker + blob store + KV together: round trip, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides** |
+| `OrphanSweeperTest` | 8 | Reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
+| `ObjectStorageServiceTest` | 20 | Real chunker + blob store + KV together: round trip, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
-| `InternalObjectControllerIntegrationTest` | 11 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys |
+| `InternalObjectControllerIntegrationTest` | 12 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint |
 | `ObjectControllerTest` | 14 | Routing, key capture, HEAD not downloading, route precedence, error forwarding |
-| **Total automated** | **215** | |
+| **Total automated** | **228** | |
 | `scripts/e2e.sh` | 42 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling |
-| `scripts/durability.sh` | 13 checks | Restarts chunk-service; asserts recovery and that a second instance refuses the same root |
+| `scripts/durability.sh` | 21 checks | Restarts chunk-service; asserts recovery; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
 
 Three deliberate choices about *how* these test:
 
@@ -707,6 +748,9 @@ not reach.
 | `deepstorage.metadata.engine` | `rocksdb` | Or `memory`, which logs a warning because a restart then orphans every blob |
 | `deepstorage.metadata.directory` | `<root>/metadata` | So a node's whole state lives under one root |
 | `deepstorage.metadata.sync-writes` | `true` | fsync each metadata write before acknowledging it — one per uploaded object; pins are never written |
+| `deepstorage.sweep.enabled` | `true` | Orphan sweep on a schedule; forced off for the in-memory engine (§8.5) |
+| `deepstorage.sweep.initial-delay` / `interval` | `5m` / `1h` | Before the first sweep, and between the end of one and the start of the next |
+| `deepstorage.sweep.staging-grace` | `15m` | Staging files younger than this are left alone |
 | `deepstorage.storage.chunk-size` | `4MB` | Spring `DataSize`, binary units. Changing it does not rewrite existing objects — each records its own chunk list, so old objects keep reading correctly |
 | `server.tomcat.max-swallow-size` | `-1` | §10 |
 | `server.tomcat.threads.max` | `32` | §10 |
@@ -739,10 +783,11 @@ singular `spring.http.client.*` no longer exists. Not used here — the client i
   Disk is `unique chunks × chunk-size`, so dedup gain rises with duplicate content.
 - **Sizing memory:** `threads.max × chunk-size` for upload buffers, plus metadata. The 2 GiB
   proof shows steady state is ~23 MiB RSS.
-- **Reclaiming space** happens synchronously on overwrite and delete. There is no background GC,
-  so a blob leaked by a crash between its write and its commit — or by `unlinkOrphans` failing,
-  which is logged at ERROR — stays until removed by hand. A sweep comparing `blobs/` against the
-  KV is now feasible, since the KV survives a restart, and is the next roadmap item. A crash
-  mid-upload leaks only blob files, never a reference count, because pins are not persisted.
+- **Reclaiming space** happens synchronously on overwrite and delete. A blob leaked by a crash
+  between its write and its commit, or by an unlink that failed (logged at ERROR), is reclaimed by
+  the next orphan sweep (§8.5) — hourly, or on demand with
+  `curl -X POST localhost:8081/internal/maintenance/sweep`. A sweep that logs "metadata holds no
+  objects but blobs exist" has refused to run: check `deepstorage.metadata.directory` before
+  removing anything by hand.
 - **Metadata size** is roughly 32 bytes per chunk plus a small per-object header, so ~8 KB per
   GiB of stored data at the 4 MiB chunk size. The 2 GiB proof measured 228 KB.
