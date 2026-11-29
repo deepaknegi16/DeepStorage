@@ -10,7 +10,22 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Fix: unlink race could lose a freshly written blob — `pending` · 2026-10-24
+### Skip rewriting blobs that are already stored — `pending` · 2026-11-29
+
+- `BlobStore.put` checks the target first and skips the write when a blob of the expected length
+  already exists, returning whether it wrote. Duplicate content now costs a `stat` instead of a
+  write and a full device flush per 4 MiB chunk.
+- A blob of the wrong length is logged and rewritten, so a truncated blob is still repaired the
+  next time its content is uploaded.
+- Safe because the service calls `put` under the hash's `ChunkLocks` stripe after pinning, so no
+  unlink can run between the check and the commit. The precondition is on the interface.
+- Measured A/B against `2955332`, three rounds, fresh storage each: 2 GiB of zeros 5.3–10.7 s →
+  2.55 s; re-uploading 1 GiB of random content under a new key 3.7–6.6 s → 1.25–1.38 s; uploads
+  of new content unchanged.
+- Verified: 215 automated tests (+2), `e2e.sh` 42/42, `durability.sh` 13/13, 2 GiB round trip
+  byte-identical under 256 MiB heaps.
+
+### Fix: unlink race could lose a freshly written blob — `2955332` · 2026-10-24
 
 A correctness fix, found while planning; it had existed since Milestone 1.
 
@@ -71,14 +86,16 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Skip writing a blob that already exists.** Every chunk is currently written and fsynced,
-   duplicates included, which now dominates upload time (a full device flush per 4 MiB on macOS).
-   Now safe: the existence check runs under the hash's stripe after the pin, and an unlink cannot
-   run concurrently. It reverses a stated choice — `BlobStore.put` deliberately rewrites so a
-   truncated blob self-heals — so it should come with a size check, not a bare `exists`.
-2. **Orphan sweep** (roadmap item 3). Reclaim blob files that nothing references, such as those
+1. **Orphan sweep** (roadmap item 3). Reclaim blob files that nothing references, such as those
    left by a crash mid-upload. Uses the same stripe + `isReferenced` protocol as the unlink, so it
    cannot sweep a blob an in-flight upload has pinned.
-3. **Range reads** (roadmap item 4). Nearly free with fixed chunks.
-4. Then the rest of the roadmap in [docs/HLD.md](docs/HLD.md) §8: content-defined chunking,
+2. **Range reads** (roadmap item 4). Nearly free with fixed chunks.
+3. **Verify chunk hashes on read.** The write path now catches only truncation; bit rot in a
+   stored blob goes undetected. The read path already streams every byte, so hashing there is
+   cheap, though a mismatch after `Content-Length` is sent can only abort the response.
+4. **Re-baseline resident memory.** The README's "23 MiB per process" no longer reproduces: on
+   2026-11-29 *both* this build and the previous one sat at 200–300 MiB RSS (within the 256 MiB
+   heap cap, no OOM) on the same workload that measured 32 MiB on 2026-10-24. The environment
+   changed, not the code; find out what before quoting a number again.
+5. Then the rest of the roadmap in [docs/HLD.md](docs/HLD.md) §8: content-defined chunking,
    multipart upload, a shared metadata tier, replication, an S3-compatible surface.

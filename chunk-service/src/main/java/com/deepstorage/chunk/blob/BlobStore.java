@@ -15,12 +15,21 @@ public interface BlobStore {
     /**
      * Durably stores {@code len} bytes of {@code buf} under {@code hash}.
      *
-     * <p>Idempotent: writing a hash that already exists is a no-op from the caller's point of
-     * view. Implementations should still perform the write rather than short-circuit on an
-     * existence check &mdash; it costs a few hundred microseconds and makes the store
-     * self-healing if a blob was truncated or lost.
+     * <p>Idempotent. Because a blob is addressed by the hash of its content, a blob already stored
+     * under {@code hash} with the expected length holds these bytes, and implementations should
+     * skip the write: rewriting means a full fsync per chunk, which made re-uploading duplicate
+     * content cost as much as uploading new content. A blob of the <em>wrong</em> length is
+     * damaged and must be rewritten, so the store still repairs a truncated blob the next time
+     * its content is uploaded.
+     *
+     * <p><strong>Precondition:</strong> the caller must exclude a concurrent
+     * {@link #deleteIfExists} of the same hash for the duration of the call. Otherwise the blob
+     * could be unlinked between the existence check and the caller's commit. In chunk-service
+     * that is the hash's {@code ChunkLocks} stripe.
+     *
+     * @return true if the blob was written, false if an intact one was already stored
      */
-    void put(String hash, byte[] buf, int off, int len) throws IOException;
+    boolean put(String hash, byte[] buf, int off, int len) throws IOException;
 
     boolean exists(String hash);
 

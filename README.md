@@ -132,10 +132,12 @@ Measured against the store directly, the metadata cost of a 512-chunk (2 GiB) in
 ~1.4 s (513 fsyncs) to ~5 ms (one). See [docs/LLD.md](docs/LLD.md) §6 for why the pins stay
 visible to concurrent deletes even though they are never persisted.
 
-What remains per chunk is the **blob** fsync: every chunk is written to a temp file and fsynced
-before its rename, duplicates included. On macOS that is a full device flush per 4 MiB, and it is
-now what dominates upload time — and its noise (the same build varies 7–13 s on the 2 GiB case
-run to run) is why the metadata saving does not show up clearly in end-to-end wall-clock.
+Blobs are fsynced too, but **only when they are new**. A chunk whose blob is already stored with
+the right length is not rewritten, so duplicate content costs a `stat` rather than a write and a
+full device flush per 4 MiB. A blob of the wrong length is rewritten, which repairs truncation.
+Measured A/B against the previous build, three rounds each: the all-zeros 2 GiB upload went from
+5.3–10.7 s to a steady 2.55 s, and re-uploading 1 GiB of random content under a new key from
+3.7–6.6 s to 1.25–1.38 s. Uploads of new content are unchanged.
 
 ## Documentation
 
@@ -179,8 +181,8 @@ chunk 7 after `Content-Length` had already been sent.
   rather than corrupting anything — the constraint is enforced, not just documented. Sharing the
   storage tier needs a networked metadata service or key-space sharding. data-service scales
   freely.
-- **Every chunk's blob is fsynced, duplicates included**, so large uploads pay for durability
-  linearly in chunk count. Metadata is one fsync per object. See *Metadata durability* above.
+- **Every new blob is fsynced on its own**, so uploading new content pays for durability
+  linearly in its number of distinct new chunks. Duplicates and metadata cost no extra fsync.
 - **There is no orphan sweep.** A crash between writing a blob and committing its object leaves
   an unreferenced blob behind (but no stray reference count — pins are not persisted). The window is now small — before persistence, *every* blob was
   orphaned by a restart — but reclaiming it still needs a pass comparing `blobs/` against the KV.

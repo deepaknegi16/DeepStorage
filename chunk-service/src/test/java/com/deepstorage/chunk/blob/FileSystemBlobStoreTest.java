@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -86,14 +87,53 @@ class FileSystemBlobStoreTest {
     void putIsIdempotent() throws IOException {
         byte[] content = "same bytes".getBytes();
 
-        store.put(HASH_A, content, 0, content.length);
-        store.put(HASH_A, content, 0, content.length);
+        assertTrue(store.put(HASH_A, content, 0, content.length), "the first put writes");
+        assertFalse(store.put(HASH_A, content, 0, content.length), "the second finds it intact");
 
         assertEquals(1, blobCount());
         try (InputStream in = store.openRead(HASH_A)) {
             assertArrayEquals(content, in.readAllBytes());
         }
         assertNoTempFilesLeft();
+    }
+
+    /**
+     * The point of skipping: a rewrite replaces the file by rename, so an unchanged file identity
+     * proves no write, and therefore no fsync, happened.
+     */
+    @Test
+    @DisplayName("a put of an already-stored blob leaves the file untouched")
+    void intactBlobIsNotRewritten() throws IOException {
+        byte[] content = "same bytes".getBytes();
+        store.put(HASH_A, content, 0, content.length);
+        Object identity = fileKey(store.pathFor(HASH_A));
+
+        store.put(HASH_A, content, 0, content.length);
+
+        assertEquals(identity, fileKey(store.pathFor(HASH_A)), "the file must not have been replaced");
+        assertNoTempFilesLeft();
+    }
+
+    @Test
+    @DisplayName("a truncated blob is rewritten by the next put of its content")
+    void truncatedBlobIsRepaired() throws IOException {
+        byte[] content = "the whole chunk".getBytes();
+        store.put(HASH_A, content, 0, content.length);
+        Files.write(store.pathFor(HASH_A), new byte[] {'t', 'h', 'e'});   // simulated damage
+
+        assertTrue(store.put(HASH_A, content, 0, content.length), "a wrong-length blob must be rewritten");
+
+        try (InputStream in = store.openRead(HASH_A)) {
+            assertArrayEquals(content, in.readAllBytes());
+        }
+        assertNoTempFilesLeft();
+    }
+
+    private static Object fileKey(Path path) throws IOException {
+        Object key = Files.readAttributes(path, BasicFileAttributes.class).fileKey();
+        // fileKey is optional; every platform this runs on provides one (device + inode).
+        assertTrue(key != null, "this filesystem exposes no file identity");
+        return key;
     }
 
     @Test
@@ -115,7 +155,7 @@ class FileSystemBlobStoreTest {
         assertTrue(store.deleteIfExists(HASH_A));
         assertFalse(store.exists(HASH_A));
 
-        store.put(HASH_A, content, 0, content.length);
+        assertTrue(store.put(HASH_A, content, 0, content.length), "a deleted blob must be written again");
 
         assertTrue(store.exists(HASH_A));
         assertEquals(1, blobCount());

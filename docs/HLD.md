@@ -302,15 +302,17 @@ events. That measurement is the actual proof that nothing in the path buffers.
 
 **Durability has a measured price, now paid once per object for metadata.** Pins are in memory
 (§6.2), so ingest's metadata cost is the commit's single fsync: measured against the store, a
-512-chunk ingest went from ~1.4 s of metadata writes to ~5 ms. The remaining per-chunk cost is the
-blob fsync, which is written for every chunk — duplicates included — and now dominates upload time.
+512-chunk ingest went from ~1.4 s of metadata writes to ~5 ms. Blobs are written only when new
+or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went from 5.3–10.7 s to
+2.55 s, and re-uploading 1 GiB of existing content from 3.7–6.6 s to ~1.3 s.
 
 ### Known limits
 
 | Limit | Consequence | Resolution |
 |---|---|---|
 | chunk-service single-instance | No storage-tier horizontal scale; enforced by RocksDB's directory lock | Networked metadata service, or key-space sharding |
-| One blob fsync per chunk on ingest, duplicates included | Large uploads pay for durability linearly in chunk count | Skip the write when the blob already exists; group fsyncs per upload |
+| One blob fsync per new chunk | Uploads of new content pay for durability linearly in distinct new chunks | Group an upload's blob fsyncs |
+| No content verification of stored blobs | Bit rot in a blob is not detected; only truncation is, and only when the content is uploaded again | Verify the chunk hash on read |
 | No orphan sweep | A crash between writing a blob and committing its object leaves an unreferenced blob | A pass comparing `blobs/` against the KV — now feasible, since the KV persists |
 | No parent-directory fsync | A crash right after a blob's atomic rename can lose the directory entry | Java exposes no portable primitive; needs a JNI or external call |
 | Fixed-size chunking | Inserting bytes near the start re-chunks the rest | Content-defined chunking behind `Chunker` |
@@ -325,8 +327,8 @@ blob fsync, which is written for every chunk — duplicates included — and now
 2. ~~**Batch ingest retains**~~ — **done.** Pins live in memory beside the durable committed
    counts, under the same lock; `commit` converts them in the batch that installs the object. One
    metadata fsync per object instead of per chunk.
-   **Next:** skip writing blobs that already exist, ahead of item 3 (the unlink race that
-   blocked it is fixed — §6.4). [CHANGELOG.md](../CHANGELOG.md) tracks what each commit delivered and the order.
+   Since then, the unlink race is fixed (§6.4) and intact blobs are no longer rewritten.
+   [CHANGELOG.md](../CHANGELOG.md) tracks what each commit delivered and the order.
 3. **Orphan sweep** — compare `blobs/` against the KV and reclaim what nothing references. Only
    meaningful now that the KV survives a restart.
 4. **Range reads** — nearly free with fixed chunks: `chunkIndex = offset / chunkSize`.
@@ -343,14 +345,14 @@ blob fsync, which is written for every chunk — duplicates included — and now
 
 | Layer | Coverage |
 |---|---|
-| Unit (178 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides |
+| Unit (180 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired |
 | Slice (14) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding |
 | Integration (11) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json |
 | End-to-end (42 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling |
 | Durability (13 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive; a second instance refuses the same root |
 | Load/memory | 2 GiB round trip under a 256 MiB heap |
 
-**213 automated tests plus 55 script checks, all passing.** See [LLD](LLD.md) §11 for the
+**215 automated tests plus 55 script checks, all passing.** See [LLD](LLD.md) §11 for the
 test-by-test breakdown.
 
 The contract suite is the strongest evidence that adding persistence changed nothing observable:

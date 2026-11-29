@@ -48,8 +48,11 @@ public final class FileSystemBlobStore implements BlobStore {
     }
 
     @Override
-    public void put(String hash, byte[] buf, int off, int len) throws IOException {
+    public boolean put(String hash, byte[] buf, int off, int len) throws IOException {
         Path target = pathFor(hash);
+        if (isIntact(target, len)) {
+            return false;
+        }
         Path tmp = tmpDir.resolve(hash + "." + UUID.randomUUID() + ".tmp");
         try {
             try (FileChannel ch = FileChannel.open(tmp,
@@ -65,6 +68,30 @@ public final class FileSystemBlobStore implements BlobStore {
             // Only reached with the temp file still present if the write or the move threw.
             Files.deleteIfExists(tmp);
         }
+        return true;
+    }
+
+    /**
+     * Whether {@code target} already holds a complete blob of {@code len} bytes.
+     *
+     * <p>A length check, not a content check. Blobs land by atomic rename after an fsync, so the
+     * only way a stored blob differs from its content is on-disk damage, and the damage worth
+     * catching on the write path is truncation, which a {@code stat} detects. Verifying content
+     * would mean reading and hashing the whole blob on every duplicate chunk; detecting bit rot
+     * belongs on the read path, where the bytes are read anyway.
+     */
+    private static boolean isIntact(Path target, int len) throws IOException {
+        long size;
+        try {
+            size = Files.size(target);
+        } catch (java.nio.file.NoSuchFileException e) {
+            return false;
+        }
+        if (size != len) {
+            log.warn("Blob {} is {} bytes, expected {}; rewriting it", target.getFileName(), size, len);
+            return false;
+        }
+        return true;
     }
 
     @Override

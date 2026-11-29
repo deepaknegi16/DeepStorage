@@ -71,6 +71,7 @@ public class ObjectStorageService {
         HexFormat hex = HexFormat.of();
 
         List<String> retained = new ArrayList<>();
+        int[] written = {0};   // a counter the chunk callback can update
         boolean committed = false;
         try {
             long size = chunker.chunk(in, (buf, off, len) -> {
@@ -86,7 +87,11 @@ public class ObjectStorageService {
                 ReentrantLock lock = chunkLocks.lockFor(hash);
                 lock.lock();
                 try {
-                    blobs.put(hash, buf, off, len);
+                    // Under the stripe, so "already stored" cannot be invalidated by an unlink
+                    // before this upload commits; see BlobStore#put.
+                    if (blobs.put(hash, buf, off, len)) {
+                        written[0]++;
+                    }
                 } finally {
                     lock.unlock();
                 }
@@ -102,7 +107,7 @@ public class ObjectStorageService {
 
             unlinkOrphans(metadata.commit(stored));
             committed = true;
-            log.debug("Stored {} ({} bytes, {} chunks)", key, size, retained.size());
+            log.debug("Stored {} ({} bytes, {} chunks, {} new blobs)", key, size, retained.size(), written[0]);
             return stored;
         } finally {
             if (!committed) {

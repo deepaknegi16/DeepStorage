@@ -156,10 +156,16 @@ class ObjectStorageServiceTest {
 
         ObjectMetadata first = put("a.bin", content);
         long afterFirst = blobCount();
+
+        Path firstBlob = blobs.pathFor(first.chunkHashes().getFirst());
+        Object identity = Files.readAttributes(firstBlob, java.nio.file.attribute.BasicFileAttributes.class).fileKey();
         ObjectMetadata second = put("b.bin", content);
 
         assertEquals(2, afterFirst);
         assertEquals(afterFirst, blobCount(), "the second upload should add no blobs");
+        assertEquals(identity,
+                Files.readAttributes(firstBlob, java.nio.file.attribute.BasicFileAttributes.class).fileKey(),
+                "the second upload should not rewrite a blob it shares");
         assertEquals(first.chunkHashes(), second.chunkHashes());
         assertEquals(2, metadata.refCount(first.chunkHashes().getFirst()));
         assertArrayEquals(content, get("a.bin"));
@@ -501,11 +507,11 @@ class ObjectStorageServiceTest {
         }
 
         @Override
-        public void put(String hash, byte[] buf, int off, int len) throws IOException {
+        public boolean put(String hash, byte[] buf, int off, int len) throws IOException {
             if (watchPuts) {
                 putEntered.countDown();
             }
-            delegate.put(hash, buf, off, len);
+            return delegate.put(hash, buf, off, len);
         }
 
         @Override

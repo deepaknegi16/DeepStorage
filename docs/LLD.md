@@ -86,7 +86,7 @@ every time, so a future change to per-chunk allocation is caught rather than sil
 
 ```java
 public interface BlobStore {
-    void put(String hash, byte[] buf, int off, int len) throws IOException;  // idempotent
+    boolean put(String hash, byte[] buf, int off, int len) throws IOException;  // false = already intact
     boolean exists(String hash);
     InputStream openRead(String hash) throws IOException;                    // NoSuchFileException if absent
     boolean deleteIfExists(String hash) throws IOException;
@@ -188,8 +188,16 @@ Why each detail:
   addresses content that matches it.
 - **`REPLACE_EXISTING`** makes a concurrent write of the same hash harmless — both writers
   produced byte-identical content, so whichever rename lands last is still correct.
-- **Always write, never skip on `exists()`** — `put` becomes idempotent and self-healing for a
-  few hundred microseconds of redundant I/O.
+- **Skip an intact blob, rewrite a damaged one.** `put` first `stat`s the target; if it exists
+  with exactly `len` bytes it returns `false` without writing. Content addressing makes the length
+  check sufficient against everything except on-disk damage, and the damage the write path can
+  cheaply catch is truncation — a wrong length is logged at WARN and rewritten. Bit rot needs a
+  content check, which belongs on the read path. This reverses the original "always write" choice:
+  that choice cost a full fsync per duplicate chunk, which became the dominant upload cost once
+  metadata dropped to one fsync per object.
+- **The skip relies on the caller.** Between the `stat` and the upload's commit, nothing may unlink
+  the blob. `ObjectStorageService` guarantees it by calling `put` under the hash's `ChunkLocks`
+  stripe after pinning (§8.4); the precondition is written on the interface.
 - **Hash validation** (64 lowercase hex chars) before `resolve`. Hashes are generated
   internally so this cannot fire today; it exists so a future caller forwarding an external hash
   cannot turn `resolve` into a path-traversal primitive.
@@ -333,9 +341,8 @@ WAL being a sequential log, so the commit's fsync would also persist the precedi
 depends on WAL-rotation behaviour not verified here, and would still persist pins that a crash
 then strands forever.
 
-End-to-end upload time is now dominated by the **blob** fsync, which every chunk pays —
-duplicates included — and is a full device flush on macOS. Its run-to-run noise (7–13 s on the
-same 2 GiB build) is larger than the metadata saving, so wall-clock is not the measure to use.
+Blob writes are skipped for chunks already stored intact (§4), so a duplicate chunk costs no fsync
+of either kind. Uploading new content still pays one blob fsync per distinct new chunk.
 
 ### Listing
 
@@ -637,7 +644,7 @@ clearer and free of the converter's length quirk.
 |---|---|---|
 | `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
-| `FileSystemBlobStoreTest` | 11 | Fan-out path, offset/length slicing, idempotent `put`, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
+| `FileSystemBlobStoreTest` | 13 | Fan-out path, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
 | `MetadataStoreContractTest` | 39 **× 2 stores** | **Overwrite orphan set**, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
 | `RocksDbMetadataStoreTest.Persistence` | 10 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock |
 | `MetadataCodecTest` | 25 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records |
@@ -645,7 +652,7 @@ clearer and free of the converter's length quirk.
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
 | `InternalObjectControllerIntegrationTest` | 11 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys |
 | `ObjectControllerTest` | 14 | Routing, key capture, HEAD not downloading, route precedence, error forwarding |
-| **Total automated** | **213** | |
+| **Total automated** | **215** | |
 | `scripts/e2e.sh` | 42 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling |
 | `scripts/durability.sh` | 13 checks | Restarts chunk-service; asserts recovery and that a second instance refuses the same root |
 
