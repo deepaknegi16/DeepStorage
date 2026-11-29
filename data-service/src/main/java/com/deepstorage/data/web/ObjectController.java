@@ -6,6 +6,7 @@ import com.deepstorage.common.api.ObjectSummary;
 import com.deepstorage.data.client.ChunkServiceClient;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -13,6 +14,7 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -66,9 +68,13 @@ class ObjectController {
         }
     }
 
+    /** The object, or one byte range of it; {@code Range} and {@code If-Range} pass through. */
     @GetMapping("/objects/{*key}")
-    void get(@PathVariable String key, HttpServletResponse response) throws IOException {
-        storage.download(ObjectKeys.normalize(key), response);
+    void get(@PathVariable String key,
+             @RequestHeader(value = HttpHeaders.RANGE, required = false) String range,
+             @RequestHeader(value = HttpHeaders.IF_RANGE, required = false) String ifRange,
+             HttpServletResponse response) throws IOException {
+        storage.download(ObjectKeys.normalize(key), range, ifRange, response);
     }
 
     /**

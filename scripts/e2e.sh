@@ -56,6 +56,25 @@ check "HEAD is 200"                 "$(status "$W/head.h")" 200
 check "HEAD reports the full size"  "$(hdr "$W/head.h" content-length)" "$(wc -c < "$W/in.bin" | tr -d ' ')"
 check "HEAD sends no body"          "$(curl -sS -o "$W/head.body" -w '%{size_download}' -I "$EDGE/objects/docs/report.bin")" 0
 
+section "range reads"
+# Through both services. Slices come from dd over the same file, so a wrong offset anywhere in
+# either hop shows up as a digest mismatch. 4194304 is the first chunk boundary at 4 MiB.
+size=$(wc -c < "$W/in.bin" | tr -d ' ')
+slice() { dd if="$W/in.bin" bs=1 skip="$1" count="$2" status=none 2>/dev/null; }
+# bs=1 over 4 MiB is slow; take the boundary slice with a block-aligned read instead.
+dd if="$W/in.bin" bs=1024 skip=4095 count=2 status=none > "$W/expect.bin"
+curl -sS -r 4193280-4195327 -D "$W/range.h" -o "$W/range.bin" "$EDGE/objects/docs/report.bin"
+check "a range across a chunk boundary is 206"       "$(status "$W/range.h")" 206
+check "its Content-Range is exact"                   "$(hdr "$W/range.h" content-range)" "bytes 4193280-4195327/$size"
+check "its bytes match the same slice of the file"   "$(digest "$W/range.bin")" "$(digest "$W/expect.bin")"
+slice $((size - 10)) 10 > "$W/expect-tail.bin"
+curl -sS -r -10 -o "$W/tail.bin" "$EDGE/objects/docs/report.bin"
+check "a suffix range is the last bytes"             "$(digest "$W/tail.bin")" "$(digest "$W/expect-tail.bin")"
+curl -sS -r "$size-" -D "$W/416.h" -o /dev/null "$EDGE/objects/docs/report.bin"
+check "a range past the end is 416"                  "$(status "$W/416.h")" 416
+check "and says how long the object is"              "$(hdr "$W/416.h" content-range)" "bytes */$size"
+check "GET advertises byte ranges"                   "$(hdr "$W/get.h" accept-ranges)" bytes
+
 section "deterministic chunking and dedup"
 # Chunked transfer-encoding: the server sees a body of unknown length, framed by the transport.
 # Boundaries must still come from byte offsets, or these two uploads would not dedup.

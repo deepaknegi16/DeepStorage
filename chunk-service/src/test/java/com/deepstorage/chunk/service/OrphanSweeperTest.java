@@ -233,6 +233,7 @@ class OrphanSweeperTest {
         @Override public InputStream openRead(String hash) throws IOException { return delegate.openRead(hash); }
         @Override public boolean deleteIfExists(String hash) throws IOException { return delegate.deleteIfExists(hash); }
         @Override public Stream<String> hashes() throws IOException { return delegate.hashes(); }
+        @Override public long size(String hash) throws IOException { return delegate.size(hash); }
         @Override public int deleteStagingOlderThan(Instant cutoff) throws IOException {
             return delegate.deleteStagingOlderThan(cutoff);
         }

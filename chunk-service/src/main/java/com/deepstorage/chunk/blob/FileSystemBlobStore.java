@@ -107,6 +107,11 @@ public final class FileSystemBlobStore implements BlobStore {
     }
 
     @Override
+    public long size(String hash) throws IOException {
+        return Files.size(pathFor(hash));
+    }
+
+    @Override
     public boolean deleteIfExists(String hash) throws IOException {
         return Files.deleteIfExists(pathFor(hash));
     }

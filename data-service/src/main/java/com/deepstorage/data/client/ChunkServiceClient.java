@@ -5,6 +5,7 @@ import com.deepstorage.common.api.ListObjectsResponse;
 import com.deepstorage.common.api.ObjectMetadata;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.ClientHttpResponse;
@@ -28,8 +29,9 @@ public class ChunkServiceClient {
      * hop-by-hop ones ({@code Transfer-Encoding}, {@code Connection}) and {@code Content-Length},
      * which is set explicitly from the upstream value so the two cannot disagree.
      */
-    private static final List<String> FORWARDED_RESPONSE_HEADERS =
-            List.of(HttpHeaders.CONTENT_TYPE, HttpHeaders.ETAG, HttpHeaders.LAST_MODIFIED);
+    private static final List<String> FORWARDED_RESPONSE_HEADERS = List.of(
+            HttpHeaders.CONTENT_TYPE, HttpHeaders.ETAG, HttpHeaders.LAST_MODIFIED,
+            HttpHeaders.ACCEPT_RANGES, HttpHeaders.CONTENT_RANGE);
 
     private final RestClient client;
 
@@ -71,12 +73,37 @@ public class ChunkServiceClient {
      *
      * <p>All of it happens inside the exchange callback because the upstream response &mdash; and
      * therefore its body stream &mdash; is closed as soon as the callback returns.
+     *
+     * <p>Range handling is entirely storage's: {@code range} and {@code ifRange} are forwarded
+     * as received, and the status ({@code 200} or {@code 206}) and {@code Content-Range} come
+     * back unchanged. A {@code 416} is passed through as a status with its
+     * {@code Content-Range}, not as an error, because that header is what tells the client the
+     * object's length.
+     *
+     * @param range   the caller's {@code Range} header, or null
+     * @param ifRange the caller's {@code If-Range} header, or null
      */
-    public void download(String key, HttpServletResponse servletResponse) throws IOException {
+    public void download(String key, String range, String ifRange, HttpServletResponse servletResponse)
+            throws IOException {
         client.get()
                 .uri(builder -> builder.path(OBJECTS).queryParam("key", key).build())
+                .headers(headers -> {
+                    if (range != null) {
+                        headers.set(HttpHeaders.RANGE, range);
+                    }
+                    if (ifRange != null) {
+                        headers.set(HttpHeaders.IF_RANGE, ifRange);
+                    }
+                })
                 .exchange((request, response) -> {
+                    if (response.getStatusCode().value() == HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE.value()) {
+                        servletResponse.setStatus(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE.value());
+                        copyHeaders(response, servletResponse);
+                        servletResponse.setContentLengthLong(0);
+                        return null;
+                    }
                     requireSuccess(response);
+                    servletResponse.setStatus(response.getStatusCode().value());
                     copyHeaders(response, servletResponse);
                     long length = response.getHeaders().getContentLength();
                     if (length >= 0) {

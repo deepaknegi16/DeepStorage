@@ -10,7 +10,24 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Orphan sweep — `pending` · 2026-11-29
+### Range reads — `pending` · 2026-11-29
+
+Roadmap item 4.
+
+- `GET` honours a single `Range: bytes=a-b | a- | -n` (RFC 9110) with `206` and `Content-Range`,
+  answers `416` with `Content-Range: bytes */size` past the end, and supports `If-Range` against
+  the strong ETag. `Accept-Ranges: bytes` on `GET` and `HEAD`. A multi-range or malformed request
+  gets the whole object, which the RFC permits.
+- Resolved in chunk-service; data-service forwards the headers and relays `206`/`416` unchanged.
+- The start is found by blob lengths rather than `offset / chunkSize`: no metadata format change,
+  and correct for variable-size chunks once content-defined chunking lands.
+- Measured: the last 1 MiB of a 1 GiB object in ~5 ms through both services, against ~1 s for
+  the whole object.
+- Verified: 269 automated tests (+41), including every range ending on, before or after a chunk
+  boundary checked against the original bytes; `e2e.sh` 49/49 (+7, ranges against `dd` slices);
+  `durability.sh` 21/21.
+
+### Orphan sweep — `5c2928b` · 2026-11-29
 
 Roadmap item 3.
 
@@ -103,16 +120,17 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Range reads** (roadmap item 4). Nearly free with fixed chunks.
-2. **Verify chunk hashes on read.** The write path now catches only truncation; bit rot in a
+1. **Verify chunk hashes on read.** The write path now catches only truncation; bit rot in a
    stored blob goes undetected. The read path already streams every byte, so hashing there is
-   cheap, though a mismatch after `Content-Length` is sent can only abort the response.
-3. **Dangling-reference check.** The reverse of the sweep: committed chunk lists pointing at blobs
+   cheap, though a mismatch after `Content-Length` is sent can only abort the response. Range
+   reads complicate it: a hash covers a whole chunk, so a range that starts or ends inside one
+   must either read the whole edge chunk to verify it or skip verification for that part.
+2. **Dangling-reference check.** The reverse of the sweep: committed chunk lists pointing at blobs
    that are missing (the parent-directory fsync gap can cause this). Report, not repair — there
    is nothing to repair it from until replication exists.
-4. **Re-baseline resident memory.** The README's "23 MiB per process" no longer reproduces: on
+3. **Re-baseline resident memory.** The README's "23 MiB per process" no longer reproduces: on
    2026-11-29 *both* this build and the previous one sat at 200–300 MiB RSS (within the 256 MiB
    heap cap, no OOM) on the same workload that measured 32 MiB on 2026-10-24. The environment
    changed, not the code; find out what before quoting a number again.
-5. Then the rest of the roadmap in [docs/HLD.md](docs/HLD.md) §8: content-defined chunking,
+4. Then the rest of the roadmap in [docs/HLD.md](docs/HLD.md) §8: content-defined chunking,
    multipart upload, a shared metadata tier, replication, an S3-compatible surface.

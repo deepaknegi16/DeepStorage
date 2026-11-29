@@ -36,6 +36,12 @@ Metadata now lives in an embedded RocksDB instance rather than process-local map
 a restart. This closes roadmap item 1 and removes the limit that made a restart orphan every blob
 on disk. It does **not** make the storage tier horizontally scalable — §8 explains why.
 
+### Added since: range reads
+
+`GET` honours a single `Range: bytes=…` (RFC 9110) with `206` and `Content-Range`, `416` past the
+end, and `If-Range` against the strong ETag. The range is resolved in chunk-service; data-service
+forwards the headers and relays the status. Closes roadmap item 4.
+
 ### Added since: in-memory pins, one metadata fsync per object
 
 Pins held by in-flight uploads and downloads are no longer persisted. They live in memory beside
@@ -334,7 +340,9 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
    is neither committed nor pinned, through the same stripe and re-check every unlink uses, plus
    stale staging files. Scheduled and on demand; refuses to run against the in-memory engine or
    against empty metadata with blobs on disk.
-4. **Range reads** — nearly free with fixed chunks: `chunkIndex = offset / chunkSize`.
+4. ~~**Range reads**~~ — **done.** Offsets are located by the lengths of the blobs before the
+   range, not by `offset / chunkSize`, so this keeps working when content-defined chunking makes
+   chunks variable. The last 1 MiB of a 1 GiB object returns in ~5 ms against ~1 s for the whole.
 5. **Content-defined chunking** — a rolling-hash `Chunker` so edits only re-chunk locally.
 6. **Multipart upload** — required for very large objects over unreliable links.
 7. **Shared metadata tier** — the real fix for single-instance: a networked metadata service or
@@ -348,14 +356,14 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 
 | Layer | Coverage |
 |---|---|
-| Unit (193 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired; the orphan sweep's reclaim, keep and refuse decisions |
-| Slice (14) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding |
-| Integration (11) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json |
-| End-to-end (42 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling |
+| Unit (217 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired; the orphan sweep's reclaim, keep and refuse decisions; RFC 9110 range parsing and every range ending on a chunk boundary |
+| Slice and client (18) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding; `Range`/`If-Range` forwarded and `206`/`416` relayed |
+| Integration (13) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json, the sweep endpoint, every kind of range answer |
+| End-to-end (49 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling, ranges across a chunk boundary |
 | Durability (21 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive; **`kill -9` mid-upload, restart, and the sweep reclaims exactly the stranded blobs**; a second instance refuses the same root |
 | Load/memory | 2 GiB round trip under a 256 MiB heap |
 
-**228 automated tests plus 63 script checks, all passing.** See [LLD](LLD.md) §11 for the
+**269 automated tests plus 70 script checks, all passing.** See [LLD](LLD.md) §11 for the
 test-by-test breakdown.
 
 The contract suite is the strongest evidence that adding persistence changed nothing observable:

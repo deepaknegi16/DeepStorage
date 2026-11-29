@@ -208,6 +208,21 @@ public class ObjectStorageService {
         }
     }
 
+    /** Copies until {@code limit} bytes or end of stream, whichever is first. */
+    private static long copyAtMost(InputStream in, OutputStream out, long limit) throws IOException {
+        byte[] buffer = new byte[64 * 1024];
+        long copied = 0;
+        while (copied < limit) {
+            int n = in.read(buffer, 0, (int) Math.min(buffer.length, limit - copied));
+            if (n < 0) {
+                break;
+            }
+            out.write(buffer, 0, n);
+            copied += n;
+        }
+        return copied;
+    }
+
     private static MessageDigest newSha256() {
         try {
             return MessageDigest.getInstance("SHA-256");
@@ -232,11 +247,38 @@ public class ObjectStorageService {
         }
 
         @Override
-        public void writeTo(OutputStream out) throws IOException {
+        public void writeRange(OutputStream out, long offset, long length) throws IOException {
+            long size = metadataSnapshot.size();
+            if (offset < 0 || length < 0 || offset > size - length) {
+                throw new IllegalArgumentException("range " + offset + "+" + length
+                        + " is outside an object of " + size + " bytes");
+            }
+            // Chunk lengths are read from the blobs rather than assumed equal, so this does not
+            // depend on how the object was chunked.
+            long chunkStart = 0;
+            long remaining = length;
             for (String hash : metadataSnapshot.chunkHashes()) {
-                try (InputStream chunk = blobs.openRead(hash)) {
-                    chunk.transferTo(out);
+                if (remaining == 0) {
+                    return;
                 }
+                if (offset > chunkStart) {
+                    long chunkLength = blobs.size(hash);
+                    if (offset >= chunkStart + chunkLength) {
+                        chunkStart += chunkLength;   // wholly before the range: never opened
+                        continue;
+                    }
+                }
+                long skip = Math.max(0, offset - chunkStart);
+                try (InputStream chunk = blobs.openRead(hash)) {
+                    chunk.skipNBytes(skip);   // a seek for file-backed streams
+                    long copied = copyAtMost(chunk, out, remaining);
+                    remaining -= copied;
+                    chunkStart += skip + copied;
+                }
+            }
+            if (remaining != 0) {
+                throw new java.io.EOFException(metadataSnapshot.key() + " ended " + remaining
+                        + " bytes short of its recorded size; a blob is shorter than it should be");
             }
         }
 

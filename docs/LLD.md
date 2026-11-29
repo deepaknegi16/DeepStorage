@@ -37,7 +37,7 @@ DeepStorage/
 │       ├── client/               ChunkServiceClient, UpstreamProblemException
 │       └── web/                  ObjectController, ApiExceptionHandler
 └── scripts/
-    ├── e2e.sh                    42 checks against two running services
+    ├── e2e.sh                    49 checks against two running services
     └── durability.sh             21 checks; restarts and kills chunk-service itself
 ```
 
@@ -553,7 +553,8 @@ open*, then asserts the bytes still stream correctly and the blobs are reclaimed
 | Method | Path | Success | Notes |
 |---|---|---|---|
 | `PUT` | `/objects/{*key}` | `201` + `ObjectSummary` | Raw body; overwrites |
-| `GET` | `/objects/{*key}` | `200` + bytes | `Content-Type`, `Content-Length`, `ETag`, `Last-Modified` |
+| `GET` | `/objects/{*key}` | `200` + bytes | `Content-Type`, `Content-Length`, `ETag`, `Last-Modified`, `Accept-Ranges` |
+| `GET` + `Range` | `/objects/{*key}` | `206` + bytes, or `416` | `Content-Range`; §9.5 |
 | `HEAD` | `/objects/{*key}` | `200`, no body | Own mapping |
 | `DELETE` | `/objects/{*key}` | `204` | `404` if absent |
 | `GET` | `/objects?prefix=&limit=` | `200` + `ListObjectsResponse` | `limit` default 1000 |
@@ -581,6 +582,41 @@ parameter avoids container path handling entirely — no encoded-slash rejection
 — for keys that are perfectly legal objects. The object's own content type travels in
 `X-DeepStorage-Object-Content-Type`, because `Content-Type` on that request describes the body
 (always `application/octet-stream`).
+
+### 9.5 Range reads
+
+Resolved entirely in chunk-service. data-service forwards `Range` and `If-Range` as received,
+then relays the status, `Content-Range` and `Accept-Ranges`. It passes a `416` through as a
+status rather than raising it as an upstream error, because its `Content-Range: bytes */size`
+is what tells the client how long the object is.
+
+`RangeRequest.decide(range, ifRange, etag, size)` follows RFC 9110 §14:
+
+| Request | Answer |
+|---|---|
+| `bytes=a-b`, `a-`, `-n` | `206`, last position clamped to `size-1`; a suffix longer than the object is all of it |
+| first position ≥ size, `-0`, any range of an empty object | `416` + `Content-Range: bytes */size`, no body |
+| several ranges, an unknown unit, malformed or `b < a` | `200`, the whole object — the RFC lets a server ignore `Range` |
+| `If-Range` not byte-equal to the current strong ETag (stale, weak, or an HTTP-date) | `200`, the whole object |
+
+Not serving `multipart/byteranges` is deliberate: clients that want several ranges can make
+several requests, and the multipart framing would complicate a path that otherwise streams
+straight from blobs. Positions are parsed as saturating longs, so `bytes=0-99999999999999999999`
+is clamped rather than rejected as an overflow.
+
+`ObjectReadHandle.writeRange(out, offset, length)` finds the start by **blob lengths**, not by
+`offset / chunkSize`. It `stat`s each chunk before the range to skip it unopened, then seeks into
+the first chunk it reads. This stores nothing new in metadata, which means no format change and no
+migration, and it keeps working when content-defined chunking makes chunk sizes vary. The cost is
+one `stat` per skipped chunk, at most 512 for a 2 GiB object. If that ever matters, the fix is to
+record cumulative chunk offsets in the object record. Measured: the last 1 MiB of a 1 GiB object
+takes ~5 ms through both services, against ~1 s for the whole object. `writeTo` is now simply
+`writeRange(out, 0, size)`.
+
+**Tests:** `RangeRequestTest` (32 cases of the decision table), `rangesMatchTheOriginalAcrossBoundaries`
+(every range whose ends fall on, before or after a chunk boundary, against `Arrays.copyOfRange`),
+`rangesAcrossRepeatedChunks`, the HTTP integration test, `ChunkServiceClientTest` for the relay,
+and an `e2e.sh` section comparing ranges through both services against `dd` slices.
 
 ### 9.3 Key validation — `ObjectKeys`
 
@@ -684,17 +720,19 @@ clearer and free of the converter's length quirk.
 |---|---|---|
 | `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
-| `FileSystemBlobStoreTest` | 16 | Fan-out path, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
+| `FileSystemBlobStoreTest` | 17 | Fan-out path, `size`, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
 | `MetadataStoreContractTest` | 39 **× 2 stores** | **Overwrite orphan set**, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
 | `RocksDbMetadataStoreTest.Persistence` | 10 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock |
 | `MetadataCodecTest` | 25 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records |
+| `RangeRequestTest` | 32 | RFC 9110 single ranges, suffixes, clamping, saturation, unsatisfiable cases, ignored forms, `If-Range` strong comparison |
 | `OrphanSweeperTest` | 8 | Reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
-| `ObjectStorageServiceTest` | 20 | Real chunker + blob store + KV together: round trip, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
+| `ObjectStorageServiceTest` | 23 | Real chunker + blob store + KV together: round trip, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
-| `InternalObjectControllerIntegrationTest` | 12 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint |
-| `ObjectControllerTest` | 14 | Routing, key capture, HEAD not downloading, route precedence, error forwarding |
-| **Total automated** | **228** | |
-| `scripts/e2e.sh` | 42 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling |
+| `InternalObjectControllerIntegrationTest` | 13 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range` |
+| `ObjectControllerTest` | 15 | Routing, key capture, HEAD not downloading, route precedence, error forwarding, `Range`/`If-Range` passed through |
+| `ChunkServiceClientTest` | 3 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range` |
+| **Total automated** | **269** | |
+| `scripts/e2e.sh` | 49 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices |
 | `scripts/durability.sh` | 21 checks | Restarts chunk-service; asserts recovery; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
 
 Three deliberate choices about *how* these test:

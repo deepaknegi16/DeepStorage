@@ -46,7 +46,8 @@ java -jar data-service/target/data-service-*.jar
 | Method | Path | Notes |
 |---|---|---|
 | `PUT` | `/objects/{key}` | Raw body. `201` + `ObjectSummary`. Overwrites. |
-| `GET` | `/objects/{key}` | Bytes, with `Content-Type`, `Content-Length`, `ETag` |
+| `GET` | `/objects/{key}` | Bytes, with `Content-Type`, `Content-Length`, `ETag`, `Accept-Ranges: bytes` |
+| `GET` + `Range: bytes=a-b` | `/objects/{key}` | `206` with `Content-Range`; `416` past the end. `a-`, `-n` and `If-Range` work; several ranges get the whole object |
 | `HEAD` | `/objects/{key}` | Headers only |
 | `DELETE` | `/objects/{key}` | `204`, or `404` if absent |
 | `GET` | `/objects?prefix=&limit=` | `ListObjectsResponse` |
@@ -86,7 +87,7 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 
 ```bash
 ./mvnw verify                      # 185 unit, slice, and integration tests
-scripts/e2e.sh                     # 42 checks against two running services
+scripts/e2e.sh                     # 49 checks against two running services
 scripts/durability.sh              # 21 checks: metadata survives a restart; a kill -9 mid-upload is swept clean
 ```
 
@@ -191,7 +192,8 @@ chunk 7 after `Content-Length` had already been sent.
   default, or `POST /internal/maintenance/sweep` on chunk-service). The sweep refuses to run if
   the metadata store is empty while blobs exist, since that usually means a misconfigured metadata
   directory; such blobs need removing by hand.
-- No authentication, no multipart upload, no range reads, no replication.
+- No authentication, no multipart upload, no replication. Only single byte ranges are served as
+  `206`; a multi-range request gets the whole object.
 - Fixed-size chunking means inserting bytes near the start of an object re-chunks the rest.
   `Chunker` is the seam for content-defined chunking.
 - The servlet container normalises the request path before any application code runs, and its

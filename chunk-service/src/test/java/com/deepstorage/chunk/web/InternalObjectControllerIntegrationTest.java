@@ -381,4 +381,53 @@ class InternalObjectControllerIntegrationTest {
         // The storage root is shared by every test in this class, and others count blobs.
         assertEquals(204, delete("sweep/live.bin").statusCode());
     }
+
+    private HttpResponse<byte[]> getWith(String key, String... headers) throws Exception {
+        return http.send(HttpRequest.newBuilder(uri("", key)).headers(headers).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    /** One object, every kind of range answer, over the real wire. */
+    @Test
+    @DisplayName("Range: 206 with Content-Range, 416 past the end, 200 for what it ignores")
+    void rangeRequests() throws Exception {
+        byte[] content = new byte[2 * CHUNK + 100];
+        new Random(11).nextBytes(content);
+        String key = "range/report.bin";
+        assertEquals(201, putFixedLength(key, content, null).statusCode());
+        int size = content.length;
+
+        // Spanning a chunk boundary.
+        HttpResponse<byte[]> partial = getWith(key, "Range", "bytes=" + (CHUNK - 10) + "-" + (CHUNK + 9));
+        assertEquals(206, partial.statusCode());
+        assertEquals("bytes " + (CHUNK - 10) + "-" + (CHUNK + 9) + "/" + size,
+                partial.headers().firstValue("Content-Range").orElseThrow());
+        assertEquals("20", partial.headers().firstValue("Content-Length").orElseThrow());
+        assertEquals("bytes", partial.headers().firstValue("Accept-Ranges").orElseThrow());
+        assertTrue(java.util.Arrays.equals(java.util.Arrays.copyOfRange(content, CHUNK - 10, CHUNK + 10), partial.body()));
+
+        HttpResponse<byte[]> suffix = getWith(key, "Range", "bytes=-100");
+        assertEquals(206, suffix.statusCode());
+        assertTrue(java.util.Arrays.equals(java.util.Arrays.copyOfRange(content, size - 100, size), suffix.body()));
+
+        HttpResponse<byte[]> pastEnd = getWith(key, "Range", "bytes=" + size + "-");
+        assertEquals(416, pastEnd.statusCode());
+        assertEquals("bytes */" + size, pastEnd.headers().firstValue("Content-Range").orElseThrow());
+        assertEquals(0, pastEnd.body().length);
+
+        HttpResponse<byte[]> multi = getWith(key, "Range", "bytes=0-1,5-9");
+        assertEquals(200, multi.statusCode(), "several ranges are served as the whole object");
+        assertEquals(size, multi.body().length);
+
+        String etag = partial.headers().firstValue("ETag").orElseThrow();
+        assertEquals(206, getWith(key, "Range", "bytes=0-9", "If-Range", etag).statusCode());
+        assertEquals(200, getWith(key, "Range", "bytes=0-9", "If-Range", "\"sha256:stale\"").statusCode(),
+                "a stale If-Range must get the current version whole");
+
+        HttpResponse<Void> head = http.send(HttpRequest.newBuilder(uri("", key))
+                .method("HEAD", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding());
+        assertEquals("bytes", head.headers().firstValue("Accept-Ranges").orElseThrow());
+
+        assertEquals(204, delete(key).statusCode());
+    }
 }

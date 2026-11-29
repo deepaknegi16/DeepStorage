@@ -146,7 +146,18 @@ class ObjectControllerTest {
     void getDelegatesStreaming() throws Exception {
         mvc.perform(get("/objects/docs/report.bin")).andExpect(status().isOk());
 
-        verify(storage).download(eq("docs/report.bin"), any());
+        verify(storage).download(eq("docs/report.bin"), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("GET passes Range and If-Range through to storage untouched")
+    void getForwardsRangeHeaders() throws Exception {
+        mvc.perform(get("/objects/docs/report.bin")
+                        .header("Range", "bytes=10-19")
+                        .header("If-Range", "\"sha256:abc\""))
+                .andExpect(status().isOk());
+
+        verify(storage).download(eq("docs/report.bin"), eq("bytes=10-19"), eq("\"sha256:abc\""), any());
     }
 
     @Test
@@ -155,7 +166,7 @@ class ObjectControllerTest {
         mvc.perform(head("/objects/docs/report.bin")).andExpect(status().isOk());
 
         verify(storage).head(eq("docs/report.bin"), any());
-        verify(storage, never()).download(anyString(), any());
+        verify(storage, never()).download(anyString(), any(), any(), any());
     }
 
     @Test
@@ -183,7 +194,7 @@ class ObjectControllerTest {
                 .andExpect(jsonPath("$.objects[0].key").value("docs/a.bin"))
                 .andExpect(jsonPath("$.truncated").value(false));
 
-        verify(storage, never()).download(anyString(), any());
+        verify(storage, never()).download(anyString(), any(), any(), any());
     }
 
     @Test
@@ -203,7 +214,7 @@ class ObjectControllerTest {
         byte[] problem = """
                 {"status":404,"title":"Object not found","detail":"No such object: gone.bin"}""".getBytes();
         doThrow(new UpstreamProblemException(HttpStatus.NOT_FOUND, MediaType.APPLICATION_PROBLEM_JSON, problem))
-                .when(storage).download(eq("gone.bin"), any());
+                .when(storage).download(eq("gone.bin"), any(), any(), any());
 
         mvc.perform(get("/objects/gone.bin"))
                 .andExpect(status().isNotFound())
@@ -224,7 +235,7 @@ class ObjectControllerTest {
     @DisplayName("an unreachable storage service surfaces as 502")
     void unreachableStorageIsBadGateway() throws Exception {
         doThrow(new org.springframework.web.client.ResourceAccessException("connection refused"))
-                .when(storage).download(eq("k.bin"), any());
+                .when(storage).download(eq("k.bin"), any(), any(), any());
 
         mvc.perform(get("/objects/k.bin"))
                 .andExpect(status().isBadGateway())

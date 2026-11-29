@@ -340,6 +340,71 @@ class ObjectStorageServiceTest {
         assertEquals(4, blobCount());
     }
 
+    private byte[] getRange(String key, long offset, long length) throws IOException {
+        try (ObjectReadHandle handle = service.open(key).orElseThrow()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            handle.writeRange(out, offset, length);
+            return out.toByteArray();
+        }
+    }
+
+    /**
+     * Every range whose ends fall on, just before, or just after a chunk boundary, against the
+     * same slice of the original bytes. Off-by-one errors in range reads live at exactly these
+     * offsets.
+     */
+    @Test
+    @DisplayName("a range matches the same slice of the original, at every chunk boundary")
+    void rangesMatchTheOriginalAcrossBoundaries() throws IOException {
+        byte[] content = random(3 * CHUNK + 7);
+        put("report.bin", content);
+        java.util.TreeSet<Integer> points = new java.util.TreeSet<>();
+        for (int boundary = 0; boundary <= content.length; boundary += CHUNK) {
+            for (int d = -1; d <= 1; d++) {
+                int p = boundary + d;
+                if (p >= 0 && p <= content.length) {
+                    points.add(p);
+                }
+            }
+        }
+        points.add(content.length);
+        points.add(content.length - 1);
+
+        for (int start : points) {
+            for (int end : points.tailSet(start, true)) {
+                assertArrayEquals(java.util.Arrays.copyOfRange(content, start, end),
+                        getRange("report.bin", start, end - start),
+                        "bytes [" + start + ", " + end + ")");
+            }
+        }
+    }
+
+    /** A repeated chunk is one blob read several times; the offset arithmetic must not care. */
+    @Test
+    @DisplayName("ranges work across repeats of the same chunk")
+    void rangesAcrossRepeatedChunks() throws IOException {
+        byte[] content = new byte[3 * CHUNK];
+        java.util.Arrays.fill(content, (byte) 7);
+        content[2 * CHUNK + 5] = 9;   // so the last chunk differs and a wrong offset shows
+        put("mostly-sevens.bin", content);
+
+        assertArrayEquals(java.util.Arrays.copyOfRange(content, CHUNK - 3, 2 * CHUNK + 10),
+                getRange("mostly-sevens.bin", CHUNK - 3, CHUNK + 13));
+    }
+
+    @Test
+    @DisplayName("a range outside the object is rejected before any byte is written")
+    void rangeOutsideObjectRejected() throws IOException {
+        put("small.bin", random(10));
+        try (ObjectReadHandle handle = service.open("small.bin").orElseThrow()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            assertThrows(IllegalArgumentException.class, () -> handle.writeRange(out, 5, 6));
+            assertThrows(IllegalArgumentException.class, () -> handle.writeRange(out, -1, 2));
+            assertThrows(IllegalArgumentException.class, () -> handle.writeRange(out, 0, -1));
+            assertEquals(0, out.size());
+        }
+    }
+
     /**
      * An unlink acts on an orphan list that was true when the metadata store produced it and may
      * be stale by the time the blob is removed: the store's lock is released in between, and an
@@ -562,6 +627,7 @@ class ObjectStorageServiceTest {
         @Override public boolean exists(String hash) { return delegate.exists(hash); }
         @Override public InputStream openRead(String hash) throws IOException { return delegate.openRead(hash); }
         @Override public Stream<String> hashes() throws IOException { return delegate.hashes(); }
+        @Override public long size(String hash) throws IOException { return delegate.size(hash); }
         @Override public int deleteStagingOlderThan(Instant cutoff) throws IOException {
             return delegate.deleteStagingOlderThan(cutoff);
         }

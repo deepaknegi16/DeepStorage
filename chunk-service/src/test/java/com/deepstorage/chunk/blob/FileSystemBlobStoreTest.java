@@ -132,6 +132,15 @@ class FileSystemBlobStoreTest {
     }
 
     @Test
+    @DisplayName("size reports a blob's length, and a missing blob throws")
+    void reportsSize() throws IOException {
+        store.put(HASH_A, new byte[1234], 0, 1234);
+
+        assertEquals(1234, store.size(HASH_A));
+        assertThrows(NoSuchFileException.class, () -> store.size(HASH_B));
+    }
+
+    @Test
     @DisplayName("hashes lists every stored blob")
     void listsStoredHashes() throws IOException {
         store.put(HASH_A, new byte[] {1}, 0, 1);

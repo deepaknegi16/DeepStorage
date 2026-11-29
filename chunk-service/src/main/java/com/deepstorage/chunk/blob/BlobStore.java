@@ -38,6 +38,14 @@ public interface BlobStore {
     /** @throws java.nio.file.NoSuchFileException if the blob is absent */
     InputStream openRead(String hash) throws IOException;
 
+    /**
+     * The stored blob's length in bytes. Used to locate a byte offset within an object without
+     * reading the chunks before it.
+     *
+     * @throws java.nio.file.NoSuchFileException if the blob is absent
+     */
+    long size(String hash) throws IOException;
+
     /** @return true if a blob was removed, false if it was already gone */
     boolean deleteIfExists(String hash) throws IOException;
 

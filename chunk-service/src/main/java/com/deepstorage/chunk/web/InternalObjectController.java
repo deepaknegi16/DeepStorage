@@ -67,17 +67,46 @@ class InternalObjectController {
         }
     }
 
-    /** Reassembles the object's chunks into the response body. */
+    /**
+     * Reassembles the object's chunks into the response body, or one byte range of it.
+     *
+     * <p>See {@link RangeRequest} for which {@code Range} requests become a {@code 206}. A
+     * {@code 416} carries no body, only {@code Content-Range: bytes *}{@code /size}, which is what
+     * a client needs to retry with a valid range.
+     */
     @GetMapping
-    void get(@RequestParam String key, HttpServletResponse response) throws IOException {
+    void get(@RequestParam String key,
+             @RequestHeader(value = HttpHeaders.RANGE, required = false) String range,
+             @RequestHeader(value = HttpHeaders.IF_RANGE, required = false) String ifRange,
+             HttpServletResponse response) throws IOException {
         ObjectKeys.validate(key);
         try (ObjectReadHandle handle = storage.open(key).orElseThrow(() -> new ObjectNotFoundException(key))) {
-            applyMetadataHeaders(response, handle.metadata());
-            // Set before the first byte: once the stream is written the headers are committed.
-            response.setContentLengthLong(handle.metadata().size());
-            OutputStream out = response.getOutputStream();
-            handle.writeTo(out);
-            out.flush();
+            ObjectMetadata metadata = handle.metadata();
+            applyMetadataHeaders(response, metadata);
+            long size = metadata.size();
+            // Status and lengths are set before the first byte: once the stream is written the
+            // headers are committed.
+            switch (RangeRequest.decide(range, ifRange, metadata.toSummary().etagHeader(), size)) {
+                case RangeRequest.Unsatisfiable u -> {
+                    response.setStatus(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE.value());
+                    response.setHeader(HttpHeaders.CONTENT_RANGE, RangeRequest.Unsatisfiable.contentRange(size));
+                    response.setContentLengthLong(0);
+                }
+                case RangeRequest.Partial p -> {
+                    response.setStatus(HttpStatus.PARTIAL_CONTENT.value());
+                    response.setHeader(HttpHeaders.CONTENT_RANGE, p.contentRange(size));
+                    response.setContentLengthLong(p.length());
+                    OutputStream out = response.getOutputStream();
+                    handle.writeRange(out, p.first(), p.length());
+                    out.flush();
+                }
+                case RangeRequest.Full f -> {
+                    response.setContentLengthLong(size);
+                    OutputStream out = response.getOutputStream();
+                    handle.writeTo(out);
+                    out.flush();
+                }
+            }
         }
     }
 
@@ -121,6 +150,7 @@ class InternalObjectController {
         response.setStatus(HttpStatus.OK.value());
         response.setContentType(metadata.contentType());
         response.setHeader(HttpHeaders.ETAG, metadata.toSummary().etagHeader());
+        response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
         response.setHeader(HttpHeaders.LAST_MODIFIED,
                 java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME
                         .format(metadata.createdAt().atZone(java.time.ZoneOffset.UTC)));

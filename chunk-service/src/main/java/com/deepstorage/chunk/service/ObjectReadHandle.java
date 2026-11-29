@@ -20,7 +20,21 @@ public interface ObjectReadHandle extends AutoCloseable {
     ObjectMetadata metadata();
 
     /** Streams the object's chunks in order. Writes exactly {@code metadata().size()} bytes. */
-    void writeTo(OutputStream out) throws IOException;
+    default void writeTo(OutputStream out) throws IOException {
+        writeRange(out, 0, metadata().size());
+    }
+
+    /**
+     * Streams {@code length} bytes of the object starting at byte {@code offset}.
+     *
+     * <p>Chunks wholly before {@code offset} are skipped by length alone, without being opened,
+     * and the first chunk read is entered by seeking. So a range costs I/O proportional to its
+     * own length, plus one {@code stat} per chunk skipped.
+     *
+     * @throws IllegalArgumentException unless {@code 0 <= offset}, {@code 0 <= length} and
+     *                                  {@code offset + length <= metadata().size()}
+     */
+    void writeRange(OutputStream out, long offset, long length) throws IOException;
 
     @Override
     void close();
