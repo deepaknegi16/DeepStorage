@@ -200,13 +200,15 @@ Measured end to end, both services, `-Xmx256m`:
 |---|---|---|
 | Blobs for the original | 64 | 113 |
 | **Blobs the edited copy added** | **65** (all new) | **1** |
-| Upload of 256 MiB of new content (6 runs) | 0.68–0.75 s | 1.00–1.05 s |
+| Upload of 256 MiB of new content, through both services | 0.42 s | 0.59–0.62 s |
 | Download of 1 GiB | same | same |
 
-The slowdown is the blob fsync: CDC makes ~1.8× as many chunks, and each new one is written and
-fsynced on its own. Scanning is not the cost: the chunker alone runs at ~1.6 GiB/s. That is why
-`fixed` stays the default. Batching an upload's blob fsyncs would remove most of the gap, and is
-the change to make before flipping the default.
+Where the gap comes from, measured with the blob fsync removed entirely as a ceiling: without
+fsync CDC is still ~0.15 s slower per 256 MiB, which is the chunker's scan (256 MiB at ~1.6 GiB/s).
+The rest was the ~1.8× extra fsyncs, which pipelining (§8.1) now overlaps with the upload. Before
+pipelining, CDC uploads took 1.00–1.05 s against 0.68–0.75 s for fixed. `fixed` stays the
+default because switching an existing store forfeits dedup against what is stored, not because
+of speed.
 
 Range reads needed no change (§9.5): they locate offsets by blob length, and
 `rangesAtEveryVariableBoundary` checks every range ending on, before or after a variable boundary.
@@ -229,12 +231,17 @@ Layout under `deepstorage.storage.root`:
 <root>/quarantine/<hash>.<millis>    blobs whose content failed verification on read (§8.3)
 ```
 
-`put` sequence:
+`put` is three steps, exposed separately so ingest can run the slow one on another thread (§8.1):
 
-1. `FileChannel.open(tmp, CREATE_NEW, WRITE)`, write the slice, **`force(true)`**.
-2. `Files.createDirectories(target.getParent())`.
-3. `Files.move(tmp, target, REPLACE_EXISTING, ATOMIC_MOVE)`.
-4. `finally` → `Files.deleteIfExists(tmp)` (only present if step 1 or 3 threw).
+1. **`stage`**: `FileChannel.open(tmp, CREATE_NEW, WRITE)` and write the slice. A page-cache
+   copy; afterwards the caller may reuse its buffer.
+2. **`sync`**: `force(true)` on the staging file. On macOS JDK 25 issues a full drive-cache flush
+   for this, measured at ~5 ms per 4 MiB against ~1.8 ms for a plain `fsync()`, which would not
+   survive power loss. This is the expensive, durable step.
+3. **`publish`**: `Files.createDirectories(target.getParent())`, then
+   `Files.move(tmp, target, REPLACE_EXISTING, ATOMIC_MOVE)`.
+
+`discard` removes a staging file that will not be published, and is a no-op once published.
 
 Why each detail:
 
@@ -399,7 +406,8 @@ depends on WAL-rotation behaviour not verified here, and would still persist pin
 then strands forever.
 
 Blob writes are skipped for chunks already stored intact (§4), so a duplicate chunk costs no fsync
-of either kind. Uploading new content still pays one blob fsync per distinct new chunk.
+of either kind. Uploading new content still pays one blob fsync per distinct new chunk, but
+overlapped with receiving the upload (§8.1).
 
 ### Listing
 
@@ -474,26 +482,66 @@ try {
         String hash = hex.formatHex(chunkDigest.digest());   // digest() resets
         metadata.retain(hash);        // pin BEFORE the blob exists
         retained.add(hash);
-        lockFor(hash) { blobs.put(hash, buf, off, len); }   // pin first, THEN the stripe
+        writes.write(hash, buf, off, len);   // see "Pipelined blob writes" below
     });
+    writes.awaitAll();                       // every blob durable and in place
     ObjectMetadata stored = new ObjectMetadata(key, size,
             hex.formatHex(objectDigest.digest()), contentType, Instant.now(clock), retained);
     unlinkOrphans(metadata.commit(stored));
     committed = true;
     return stored;
 } finally {
-    if (!committed) unwind(key, retained);
+    if (!committed) { writes.awaitQuietly(); unwind(key, retained); }
 }
 ```
 
-Four things worth naming:
+**Pipelined blob writes (`BlobWrites`).** For each chunk, on the upload thread:
+
+1. Skip it if this upload has already handled the hash, so a run of identical chunks is written
+   once.
+2. Under the hash's stripe, `holds(hash, len)`? If it is already stored intact, done; the pin
+   keeps it from being unlinked from now on.
+3. Take one of `MAX_SYNCS_IN_FLIGHT` (4) slots, waiting if all are taken, then `stage` the blob.
+   The chunker may now reuse its buffer.
+4. On a virtual thread: `sync` outside any lock, then `publish` under the stripe, then release the
+   slot.
+
+`awaitAll` before the commit makes the guarantee unchanged: no `201`, and no committed metadata,
+until every new blob is fsynced and renamed into place. A failure in any background step fails
+the upload, after the others have finished. On any failure the unwind first waits for in-flight
+blobs, so no rename can land after it has decided a hash is reclaimable. Memory is unchanged: an
+in-flight blob holds a staging file, not a buffer. The stripe is now held only for the existence
+check and the rename, never across an fsync.
+
+Measured, 256 MiB of new content straight to chunk-service, with the fsync-free build as a
+ceiling:
+
+| | before | pipelined | ceiling (no fsync) |
+|---|---|---|---|
+| fixed | 0.65–0.80 s | 0.38–0.64 s | 0.37–0.48 s |
+| content-defined | 0.92–0.98 s | 0.55–0.73 s | 0.52–0.66 s |
+
+Why not group the fsyncs instead: on macOS a plain `fsync` per file plus one `F_FULLFSYNC` per
+upload measured at ~2.7 ms per file against ~5.2 ms, but Java cannot issue `F_FULLFSYNC` without
+native calls, and the trick does not apply on Linux. Overlapping is portable and reaches nearly
+the same point.
+
+**Tests:** `commitWaitsForDurableBlobs` holds every sync and asserts nothing is committed or
+visible; `failedSyncFailsTheUpload` and `abortWaitsForInFlightBlobs` leave no metadata, blobs,
+pins or staging files; `repeatedChunkStagedOnce`; `inFlightSyncsAreBounded`. The delete-race tests
+(§8.4) pass unchanged against the split path.
+
+Five things worth naming:
 
 - **Both digests are locals.** A shared `MessageDigest` field would be mutated by every
   concurrent upload at once, producing hashes belonging to no object in particular. `digest()`
   resets the instance, so the per-chunk digest starts clean each time.
 - **`retain` precedes `blobs.put`.** This is HLD §6.2 in code. The pin is in memory, so it costs
   no I/O, but it is visible to a concurrent delete at once.
-- **The blob write holds the hash's stripe** (`ChunkLocks`), taken *after* the pin. See §8.4.
+- **The "already stored?" check and the rename into place hold the hash's stripe**
+  (`ChunkLocks`), taken *after* the pin. See §8.4.
+- **The commit waits for the pipeline.** `awaitAll` is what keeps "a `201` never outlives its
+  data" true once fsyncs run on other threads.
 - **The unwind is in a `finally`.** Retain-first makes it exact: the chunks written so far are
   pinned, so releasing precisely those pins identifies precisely the blobs to reclaim.
 
@@ -854,20 +902,20 @@ clearer and free of the converter's length quirk.
 | `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
 | `ContentDefinedChunkerTest` | 17 | Frozen boundaries, edit locality against fixed chunking, bounds, mean size, read-granularity independence, zeros dedup |
-| `FileSystemBlobStoreTest` | 18 | Fan-out path, `size`, quarantine kept outside the swept tree, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
+| `FileSystemBlobStoreTest` | 19 | Fan-out path, stage/sync/publish/discard, `size`, quarantine kept outside the swept tree, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
 | `MetadataStoreContractTest` | 43 **× 2 stores** | **Overwrite orphan set**, `isCommitted` ignoring pins, paging committed chunks and objects, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
 | `RocksDbMetadataStoreTest.Persistence` | 10 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock |
 | `MetadataCodecTest` | 25 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records |
 | `RangeRequestTest` | 32 | RFC 9110 single ranges, suffixes, clamping, saturation, unsatisfiable cases, ignored forms, `If-Range` strong comparison |
 | `IntegrityScrubberTest` | 7 | Healthy, missing with affected objects, corrupt then repaired, pinned-only not expected, paging, disabled, throttle |
 | `OrphanSweeperTest` | 8 | Reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
-| `ObjectStorageServiceTest` | 32 | Real chunker + blob store + KV together: round trip, the same under content-defined chunking incl. ranges at every variable boundary and an edited copy adding ≤3 blobs, dangling-reference verdict, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
+| `ObjectStorageServiceTest` | 37 | Real chunker + blob store + KV together: round trip, **pipelined writes: commit waits for durability, a failed fsync or an abort unwinds cleanly, repeats staged once, in-flight bounded**, the same under content-defined chunking incl. ranges at every variable boundary and an edited copy adding ≤3 blobs, dangling-reference verdict, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
 | `ApiExceptionHandlerTest` (both services) | 2 + 3 | A failure after the response is committed is rethrown so the connection aborts |
 | `InternalObjectControllerIntegrationTest` | 15 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range`, a corrupt chunk aborting the download, the scrub endpoint |
 | `ObjectControllerTest` | 15 | Routing, key capture, HEAD not downloading, route precedence, error forwarding, `Range`/`If-Range` passed through |
 | `ChunkServiceClientTest` | 3 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range` |
-| **Total automated** | **318** | |
+| **Total automated** | **324** | |
 | `scripts/e2e.sh` | 63 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload, a scrub finding unread damage |
 | `scripts/memory.sh` | 5 checks | Both services under `-Xmx256m`: 3 GiB of round trips byte-identical, no OOM, live heap under 64 MiB |
 | `scripts/durability.sh` | 21 checks | Restarts chunk-service; asserts recovery; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |

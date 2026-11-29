@@ -141,6 +141,31 @@ class FileSystemBlobStoreTest {
     }
 
     @Test
+    @DisplayName("a staged blob is invisible until published, and discard removes it")
+    void stageSyncPublish() throws IOException {
+        byte[] content = "staged bytes".getBytes();
+
+        BlobStore.Staged staged = store.stage(HASH_A, content, 0, content.length);
+        assertFalse(store.exists(HASH_A), "staged is not stored");
+        assertFalse(store.holds(HASH_A, content.length));
+
+        store.sync(staged);
+        store.publish(staged);
+        store.discard(staged);   // a no-op after publish
+
+        assertTrue(store.holds(HASH_A, content.length));
+        try (InputStream in = store.openRead(HASH_A)) {
+            assertArrayEquals(content, in.readAllBytes());
+        }
+        assertNoTempFilesLeft();
+
+        BlobStore.Staged abandoned = store.stage(HASH_B, content, 0, content.length);
+        store.discard(abandoned);
+        assertFalse(store.exists(HASH_B));
+        assertNoTempFilesLeft();
+    }
+
+    @Test
     @DisplayName("quarantine moves a blob out of the store, outside the tree the sweep scans")
     void quarantineMovesTheBlob() throws IOException {
         store.put(HASH_A, new byte[] {1, 2, 3}, 0, 3);

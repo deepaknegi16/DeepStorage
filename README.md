@@ -148,7 +148,16 @@ the right length is not rewritten, so duplicate content costs a `stat` rather th
 full device flush per 4 MiB. A blob of the wrong length is rewritten, which repairs truncation.
 Measured A/B against the previous build, three rounds each: the all-zeros 2 GiB upload went from
 5.3–10.7 s to a steady 2.55 s, and re-uploading 1 GiB of random content under a new key from
-3.7–6.6 s to 1.25–1.38 s. Uploads of new content are unchanged.
+3.7–6.6 s to 1.25–1.38 s.
+
+New blobs are **pipelined**. Each is written to a staging file on the upload thread, and then
+fsynced and renamed into place on a background thread while the next chunk is still arriving; the
+commit waits for every one, so a `201` still never outlives its data. JDK 25's `force(true)` on
+macOS is a full drive-cache flush (~5 ms per 4 MiB), so this is the expensive step being hidden.
+Measured through both services on 256 MiB of new content: fixed chunking 0.78–0.79 s → 0.42 s,
+content-defined 0.97–1.02 s → 0.59–0.62 s, close to the measured ceiling with fsync removed
+entirely. On a heavily loaded machine (load average 5–8 on 8 cores) the gain shrinks, but it was
+never slower.
 
 ## Documentation
 
@@ -192,8 +201,9 @@ chunk 7 after `Content-Length` had already been sent.
   rather than corrupting anything — the constraint is enforced, not just documented. Sharing the
   storage tier needs a networked metadata service or key-space sharding. data-service scales
   freely.
-- **Every new blob is fsynced on its own**, so uploading new content pays for durability
-  linearly in its number of distinct new chunks. Duplicates and metadata cost no extra fsync.
+- **Every new blob still gets its own full fsync**, overlapped with the upload but not avoided,
+  so uploading new content pays for durability per distinct new chunk. Duplicates and metadata
+  cost no extra fsync.
 - **Orphans from a crash are reclaimed by a sweep, not immediately.** A crash between writing a
   blob and committing its object leaves the blob on disk until the next orphan sweep (hourly by
   default, or `POST /internal/maintenance/sweep` on chunk-service). The sweep refuses to run if
@@ -217,11 +227,12 @@ chunk 7 after `Content-Length` had already been sent.
   |---|---|---|
   | Blobs for the original | 64 | 113 |
   | **Blobs the edited copy added** | **65** (all new) | **1** |
-  | Upload of 256 MiB of new content (6 runs) | 0.68–0.75 s | 1.00–1.05 s |
+  | Upload of 256 MiB of new content, through both services | 0.42 s | 0.59–0.62 s |
   | Download of 1 GiB | same | same |
 
-  The trade-off is more, smaller chunks (average ~2.3 MiB at a 4 MiB maximum), and every new chunk
-  pays its own blob fsync, so uploads of new content are ~45% slower. Switching never touches
+  The trade-off is more, smaller chunks (average ~2.3 MiB at a 4 MiB maximum), so uploads of new
+  content are ~40% slower than fixed: partly the extra fsyncs, partly the scan itself (~1.6 GiB/s).
+  That is still faster than fixed chunking was before blob fsyncs were pipelined. Switching never touches
   stored objects, but content already stored under one strategy does not dedup against uploads
   under the other.
 - The servlet container normalises the request path before any application code runs, and its

@@ -19,6 +19,12 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -44,6 +50,19 @@ public class ObjectStorageService {
     private final MetadataStore metadata;
     private final Clock clock;
     private final ChunkLocks chunkLocks = new ChunkLocks();
+
+    /**
+     * Runs the slow half of each blob write (fsync, then rename into place) off the upload thread.
+     * Virtual threads, because the work is blocking file I/O and the concurrency is bounded per
+     * upload by {@link #MAX_SYNCS_IN_FLIGHT}, not by a pool size that would have to be tuned.
+     */
+    private final ExecutorService blobSyncs = Executors.newVirtualThreadPerTaskExecutor();
+
+    /**
+     * Per upload, how many blobs may be staged but not yet synced and published. Bounds open
+     * files and staging disk use; each in-flight blob holds no heap, only a staging file.
+     */
+    static final int MAX_SYNCS_IN_FLIGHT = 4;
 
     public ObjectStorageService(Chunker chunker, BlobStore blobs, MetadataStore metadata, Clock clock) {
         this.chunker = chunker;
@@ -71,7 +90,7 @@ public class ObjectStorageService {
         HexFormat hex = HexFormat.of();
 
         List<String> retained = new ArrayList<>();
-        int[] written = {0};   // a counter the chunk callback can update
+        BlobWrites writes = new BlobWrites();
         boolean committed = false;
         try {
             long size = chunker.chunk(in, (buf, off, len) -> {
@@ -82,20 +101,10 @@ public class ObjectStorageService {
 
                 metadata.retain(hash);      // pin before the blob exists, never after
                 retained.add(hash);
-                // Pin first, then the stripe: see ChunkLocks for why this order closes the race
-                // with a concurrent unlink of the same hash.
-                ReentrantLock lock = chunkLocks.lockFor(hash);
-                lock.lock();
-                try {
-                    // Under the stripe, so "already stored" cannot be invalidated by an unlink
-                    // before this upload commits; see BlobStore#put.
-                    if (blobs.put(hash, buf, off, len)) {
-                        written[0]++;
-                    }
-                } finally {
-                    lock.unlock();
-                }
+                writes.write(hash, buf, off, len);
             });
+            // Every blob durable and in place before the commit, so a 201 never outlives its data.
+            writes.awaitAll();
 
             ObjectMetadata stored = new ObjectMetadata(
                     key,
@@ -107,11 +116,114 @@ public class ObjectStorageService {
 
             unlinkOrphans(metadata.commit(stored));
             committed = true;
-            log.debug("Stored {} ({} bytes, {} chunks, {} new blobs)", key, size, retained.size(), written[0]);
+            log.debug("Stored {} ({} bytes, {} chunks, {} new blobs)", key, size, retained.size(), writes.written);
             return stored;
         } finally {
             if (!committed) {
+                // Let in-flight publishes land first, so none can rename a blob into place after
+                // the unwind has decided it is reclaimable.
+                writes.awaitQuietly();
                 unwind(key, retained);
+            }
+        }
+    }
+
+    /**
+     * One upload's blob writes, pipelined. Each new chunk is written to staging on the upload
+     * thread, a page-cache copy after which the chunker may reuse its buffer, and then synced
+     * and published on a virtual thread while the next chunk is received and hashed.
+     *
+     * <p>The protocol from {@link ChunkLocks} is unchanged, just split across threads: the "already
+     * stored?" check is made under the hash's stripe after the pin, and the rename into place is
+     * made under it too. The fsync, the slow part, is made outside it, which also shortens how
+     * long a stripe is held compared with writing under it.
+     *
+     * <p>Not thread-safe: used only from the uploading thread, apart from the tasks it submits.
+     */
+    private final class BlobWrites {
+
+        /** Hashes this upload has already stored or queued; a repeat needs nothing more. */
+        private final Set<String> handled = new java.util.HashSet<>();
+        private final Semaphore slots = new Semaphore(MAX_SYNCS_IN_FLIGHT);
+        private final List<Future<?>> pending = new ArrayList<>();
+        private int written;
+
+        void write(String hash, byte[] buf, int off, int len) throws IOException {
+            if (!handled.add(hash)) {
+                return;   // an earlier occurrence in this upload is storing it; awaitAll covers it
+            }
+            ReentrantLock lock = chunkLocks.lockFor(hash);
+            lock.lock();
+            try {
+                // Under the stripe, so "already stored" cannot be invalidated by an unlink
+                // before this upload commits; see BlobStore#put.
+                if (blobs.holds(hash, len)) {
+                    return;
+                }
+            } finally {
+                lock.unlock();
+            }
+            // The slot before the staging file, so at most MAX_SYNCS_IN_FLIGHT staging files exist
+            // per upload, not one more waiting for a slot.
+            try {
+                slots.acquire();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new java.io.InterruptedIOException("interrupted waiting to sync blob " + hash);
+            }
+            BlobStore.Staged staged;
+            try {
+                staged = blobs.stage(hash, buf, off, len);
+            } catch (IOException | RuntimeException e) {
+                slots.release();
+                throw e;
+            }
+            written++;
+            pending.add(blobSyncs.submit(() -> {
+                try {
+                    blobs.sync(staged);
+                    ReentrantLock stripe = chunkLocks.lockFor(hash);
+                    stripe.lock();
+                    try {
+                        blobs.publish(staged);
+                    } finally {
+                        stripe.unlock();
+                    }
+                    return null;
+                } finally {
+                    blobs.discard(staged);   // a no-op once published
+                    slots.release();
+                }
+            }));
+        }
+
+        /** Waits for every publish; rethrows the first failure after all have finished. */
+        void awaitAll() throws IOException {
+            IOException first = null;
+            for (Future<?> f : pending) {
+                try {
+                    f.get();
+                } catch (ExecutionException e) {
+                    if (first == null) {
+                        first = e.getCause() instanceof IOException io ? io
+                                : new IOException("writing a blob failed", e.getCause());
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new java.io.InterruptedIOException("interrupted waiting for blob writes");
+                }
+            }
+            pending.clear();
+            if (first != null) {
+                throw first;
+            }
+        }
+
+        void awaitQuietly() {
+            try {
+                awaitAll();
+            } catch (IOException e) {
+                log.debug("A blob write of an aborted upload also failed", e);
             }
         }
     }

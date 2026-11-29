@@ -54,26 +54,76 @@ public final class FileSystemBlobStore implements BlobStore {
 
     @Override
     public boolean put(String hash, byte[] buf, int off, int len) throws IOException {
-        Path target = pathFor(hash);
-        if (isIntact(target, len)) {
+        if (holds(hash, len)) {
             return false;
         }
-        Path tmp = tmpDir.resolve(hash + "." + UUID.randomUUID() + ".tmp");
+        Staged staged = stage(hash, buf, off, len);
         try {
-            try (FileChannel ch = FileChannel.open(tmp,
-                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                ch.write(java.nio.ByteBuffer.wrap(buf, off, len));
-                ch.force(true);
-            }
-            Files.createDirectories(target.getParent());
-            // REPLACE_EXISTING makes a concurrent write of the same hash harmless: both writers
-            // produced byte-identical content, so whichever rename lands last is still correct.
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            sync(staged);
+            publish(staged);
         } finally {
-            // Only reached with the temp file still present if the write or the move threw.
-            Files.deleteIfExists(tmp);
+            discard(staged);   // a no-op once published: the staging file has been renamed away
         }
         return true;
+    }
+
+    @Override
+    public boolean holds(String hash, long length) throws IOException {
+        return isIntact(pathFor(hash), length);
+    }
+
+    private record StagedFile(String hash, Path file) implements Staged {
+    }
+
+    @Override
+    public Staged stage(String hash, byte[] buf, int off, int len) throws IOException {
+        pathFor(hash);   // validates the hash before it becomes part of a file name
+        Path tmp = tmpDir.resolve(hash + "." + UUID.randomUUID() + ".tmp");
+        try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            java.nio.ByteBuffer src = java.nio.ByteBuffer.wrap(buf, off, len);
+            while (src.hasRemaining()) {
+                ch.write(src);
+            }
+        } catch (IOException | RuntimeException e) {
+            Files.deleteIfExists(tmp);
+            throw e;
+        }
+        return new StagedFile(hash, tmp);
+    }
+
+    @Override
+    public void sync(Staged staged) throws IOException {
+        // On macOS, JDK 25's force(true) is a full drive-cache flush (F_FULLFSYNC): measured at
+        // ~5 ms per 4 MiB file against ~1.8 ms for a plain fsync, which would not survive power
+        // loss. So this is genuinely durable, and genuinely the expensive step.
+        try (FileChannel ch = FileChannel.open(file(staged), StandardOpenOption.WRITE)) {
+            ch.force(true);
+        }
+    }
+
+    @Override
+    public void publish(Staged staged) throws IOException {
+        Path target = pathFor(staged.hash());
+        Files.createDirectories(target.getParent());
+        // REPLACE_EXISTING makes a concurrent write of the same hash harmless: both writers
+        // produced byte-identical content, so whichever rename lands last is still correct.
+        Files.move(file(staged), target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    @Override
+    public void discard(Staged staged) {
+        try {
+            Files.deleteIfExists(file(staged));
+        } catch (IOException e) {
+            log.warn("Could not remove staging file {}; the sweep will", file(staged), e);
+        }
+    }
+
+    private static Path file(Staged staged) {
+        if (!(staged instanceof StagedFile f)) {
+            throw new IllegalArgumentException("not staged by this store: " + staged);
+        }
+        return f.file();
     }
 
     /**
@@ -85,7 +135,7 @@ public final class FileSystemBlobStore implements BlobStore {
      * would mean reading and hashing the whole blob on every duplicate chunk; detecting bit rot
      * belongs on the read path, where the bytes are read anyway.
      */
-    private static boolean isIntact(Path target, int len) throws IOException {
+    private static boolean isIntact(Path target, long len) throws IOException {
         long size;
         try {
             size = Files.size(target);

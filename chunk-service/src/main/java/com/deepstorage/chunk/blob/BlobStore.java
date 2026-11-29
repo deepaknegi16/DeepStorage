@@ -33,6 +33,41 @@ public interface BlobStore {
      */
     boolean put(String hash, byte[] buf, int off, int len) throws IOException;
 
+    /**
+     * Whether an intact blob of {@code length} bytes is stored under {@code hash}: the check
+     * {@link #put} makes before deciding to write. Same precondition as {@link #put}, if the
+     * answer is to be relied on until a commit.
+     */
+    boolean holds(String hash, long length) throws IOException;
+
+    /** A blob written to staging but not yet durable or visible under its hash. */
+    interface Staged {
+        String hash();
+    }
+
+    /**
+     * Writes {@code len} bytes of {@code buf} to a staging file, without forcing it to disk.
+     * Once this returns the caller may reuse {@code buf}: the bytes are in the file (and the page
+     * cache), so the slow part, {@link #sync}, can run later on another thread.
+     *
+     * <p>{@link #put} is {@code stage}, {@link #sync}, {@link #publish}. Splitting them lets an
+     * upload overlap one chunk's fsync with receiving the next. Every staged blob must end in
+     * either {@link #publish} or {@link #discard}.
+     */
+    Staged stage(String hash, byte[] buf, int off, int len) throws IOException;
+
+    /** Forces a staged blob's bytes to stable storage. Needs no lock: nothing else sees the file. */
+    void sync(Staged staged) throws IOException;
+
+    /**
+     * Atomically moves a synced blob into place under its hash, replacing any existing copy
+     * (identical content, by construction). Same precondition as {@link #put}.
+     */
+    void publish(Staged staged) throws IOException;
+
+    /** Removes a staged blob that will not be published. Never throws. */
+    void discard(Staged staged);
+
     boolean exists(String hash);
 
     /** @throws java.nio.file.NoSuchFileException if the blob is absent */

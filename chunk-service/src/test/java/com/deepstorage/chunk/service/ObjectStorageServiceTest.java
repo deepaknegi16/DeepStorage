@@ -663,11 +663,11 @@ class ObjectStorageServiceTest {
             assertTrue(gatedBlobs.deletePaused.await(WAIT_SECONDS, TimeUnit.SECONDS),
                     "the unlink should have passed its re-check");
 
-            gatedBlobs.watchPuts();
+            gatedBlobs.watchWrites();
             Thread uploader = background(() ->
                     raced.ingest("new.bin", "application/octet-stream", new ByteArrayInputStream(content)));
             awaitPinned(hash);
-            assertFalse(gatedBlobs.putEntered.await(300, TimeUnit.MILLISECONDS),
+            assertFalse(gatedBlobs.writeEntered.await(300, TimeUnit.MILLISECONDS),
                     "the blob write must not run while an unlink of the same hash is in progress");
 
             gatedBlobs.resumeDelete.countDown();
@@ -698,11 +698,11 @@ class ObjectStorageServiceTest {
             assertTrue(gatedBlobs.deletePaused.await(WAIT_SECONDS, TimeUnit.SECONDS),
                     "the sweep should have passed its re-check for the orphan");
 
-            gatedBlobs.watchPuts();
+            gatedBlobs.watchWrites();
             Thread uploader = background(() ->
                     raced.ingest("new.bin", "application/octet-stream", new ByteArrayInputStream(content)));
             awaitPinned(hash);
-            assertFalse(gatedBlobs.putEntered.await(300, TimeUnit.MILLISECONDS),
+            assertFalse(gatedBlobs.writeEntered.await(300, TimeUnit.MILLISECONDS),
                     "the blob write must wait for the sweep's unlink");
 
             gatedBlobs.resumeDelete.countDown();
@@ -710,6 +710,108 @@ class ObjectStorageServiceTest {
             join(uploader);
             assertEquals(1, report.get().blobsReclaimed());
             assertArrayEquals(content, get(raced, "new.bin"), "the upload must have recreated the swept blob");
+        }
+
+        // --- the pipelined write path -------------------------------------------------------
+
+        /** The guarantee the pipeline must not weaken: a 201 never outlives the data it reports. */
+        @Test
+        @DisplayName("the commit waits until every blob of the upload is synced and published")
+        void commitWaitsForDurableBlobs() throws Exception {
+            byte[] content = random(3 * CHUNK);
+            gatedBlobs.syncGate = new CountDownLatch(1);
+            AtomicReference<ObjectMetadata> stored = new AtomicReference<>();
+
+            Thread uploader = background(() -> stored.set(
+                    raced.ingest("report.bin", "application/octet-stream", new ByteArrayInputStream(content))));
+            awaitStages(3);
+            Thread.sleep(200);
+
+            assertTrue(uploader.isAlive(), "ingest must not return while a blob is unsynced");
+            assertEquals(Optional.empty(), metadata.get("report.bin"), "nor may the object be committed");
+            assertEquals(0, blobCount(), "nor may an unsynced blob be visible under its hash");
+
+            gatedBlobs.syncGate.countDown();
+            join(uploader);
+            assertArrayEquals(content, get(raced, "report.bin"));
+        }
+
+        @Test
+        @DisplayName("a failed fsync fails the upload and leaves no metadata, blobs or staging files")
+        void failedSyncFailsTheUpload() throws Exception {
+            byte[] content = random(4 * CHUNK);
+            gatedBlobs.failSyncOf = sha256Hex(java.util.Arrays.copyOfRange(content, 2 * CHUNK, 3 * CHUNK));
+
+            IOException thrown = assertThrows(IOException.class, () ->
+                    raced.ingest("report.bin", "application/octet-stream", new ByteArrayInputStream(content)));
+
+            assertTrue(thrown.getMessage().contains("simulated fsync failure"), thrown.getMessage());
+            assertEquals(Optional.empty(), metadata.get("report.bin"));
+            assertEquals(0, blobCount(), "blobs the upload did publish must be reclaimed by its unwind");
+            assertEquals(Map.of(), metadata.refCounts());
+            try (Stream<Path> staged = Files.list(blobs.tmpDir())) {
+                assertEquals(0, staged.count(), "no staging file may be left behind");
+            }
+        }
+
+        /** An aborted upload must not let a late rename land after its unwind reclaimed the hash. */
+        @Test
+        @DisplayName("an aborted upload waits for its in-flight blobs before unwinding")
+        void abortWaitsForInFlightBlobs() throws Exception {
+            gatedBlobs.syncGate = new CountDownLatch(1);
+            AtomicReference<Throwable> outcome = new AtomicReference<>();
+            Thread uploader = Thread.ofPlatform().start(() -> {
+                try {
+                    raced.ingest("broken.bin", "application/octet-stream",
+                            new FailingInputStream(random(5 * CHUNK), 3 * CHUNK));
+                } catch (Throwable e) {
+                    outcome.set(e);
+                }
+            });
+            awaitStages(3);
+            Thread.sleep(200);
+            assertTrue(uploader.isAlive(), "the unwind must wait for the staged blobs");
+
+            gatedBlobs.syncGate.countDown();
+            assertTrue(uploader.join(java.time.Duration.ofSeconds(WAIT_SECONDS)));
+            assertTrue(outcome.get() instanceof IOException, "the upload's own failure propagates: " + outcome.get());
+            assertEquals(0, blobCount(), "every published blob of the aborted upload is reclaimed");
+            assertEquals(Map.of(), metadata.refCounts());
+        }
+
+        @Test
+        @DisplayName("a chunk repeated within one upload is staged once")
+        void repeatedChunkStagedOnce() throws Exception {
+            raced.ingest("zeros.bin", "application/octet-stream", new ByteArrayInputStream(new byte[6 * CHUNK]));
+
+            assertEquals(1, gatedBlobs.stages.get(), "six occurrences of one chunk need one write");
+            assertEquals(1, blobCount());
+        }
+
+        @Test
+        @DisplayName("each upload has at most MAX_SYNCS_IN_FLIGHT blobs awaiting sync")
+        void inFlightSyncsAreBounded() throws Exception {
+            gatedBlobs.syncGate = new CountDownLatch(1);
+            Thread uploader = background(() ->
+                    raced.ingest("big.bin", "application/octet-stream", new ByteArrayInputStream(random(12 * CHUNK))));
+            awaitStages(ObjectStorageService.MAX_SYNCS_IN_FLIGHT);
+            Thread.sleep(200);
+
+            assertEquals(ObjectStorageService.MAX_SYNCS_IN_FLIGHT, gatedBlobs.stages.get(),
+                    "with every slot taken the upload must stop staging");
+
+            gatedBlobs.syncGate.countDown();
+            join(uploader);
+            assertEquals(12, gatedBlobs.stages.get());
+            assertTrue(gatedBlobs.maxSyncsInFlight.get() <= ObjectStorageService.MAX_SYNCS_IN_FLIGHT);
+        }
+
+        private void awaitStages(int n) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+            while (gatedBlobs.stages.get() < n) {
+                assertTrue(System.nanoTime() < deadline, "only " + gatedBlobs.stages.get() + " blobs staged");
+                Thread.sleep(5);
+            }
         }
 
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -789,10 +891,18 @@ class ObjectStorageServiceTest {
     private static final class GatedBlobStore implements BlobStore {
         private final BlobStore delegate;
         private volatile boolean pauseNextDelete;
-        private volatile boolean watchPuts;
+        private volatile boolean watchWrites;
         final CountDownLatch deletePaused = new CountDownLatch(1);
         final CountDownLatch resumeDelete = new CountDownLatch(1);
-        final CountDownLatch putEntered = new CountDownLatch(1);
+        /** Counted down by the first write decision made under a stripe once watching. */
+        final CountDownLatch writeEntered = new CountDownLatch(1);
+        /** When set, every sync waits for it, so a test can hold blobs staged but unpublished. */
+        volatile CountDownLatch syncGate;
+        /** When set, a sync of this hash fails, as a disk error would. */
+        volatile String failSyncOf;
+        final java.util.concurrent.atomic.AtomicInteger stages = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger syncsInFlight = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger maxSyncsInFlight = new java.util.concurrent.atomic.AtomicInteger();
 
         GatedBlobStore(BlobStore delegate) {
             this.delegate = delegate;
@@ -802,14 +912,14 @@ class ObjectStorageServiceTest {
             pauseNextDelete = true;
         }
 
-        void watchPuts() {
-            watchPuts = true;
+        void watchWrites() {
+            watchWrites = true;
         }
 
         @Override
         public boolean put(String hash, byte[] buf, int off, int len) throws IOException {
-            if (watchPuts) {
-                putEntered.countDown();
+            if (watchWrites) {
+                writeEntered.countDown();
             }
             return delegate.put(hash, buf, off, len);
         }
@@ -829,6 +939,42 @@ class ObjectStorageServiceTest {
         @Override public Stream<String> hashes() throws IOException { return delegate.hashes(); }
         @Override public long size(String hash) throws IOException { return delegate.size(hash); }
         @Override public boolean quarantine(String hash) throws IOException { return delegate.quarantine(hash); }
+
+        /** The first call an upload makes under a hash's stripe, so the one a held stripe blocks. */
+        @Override
+        public boolean holds(String hash, long length) throws IOException {
+            if (watchWrites) {
+                writeEntered.countDown();
+            }
+            return delegate.holds(hash, length);
+        }
+
+        @Override
+        public Staged stage(String hash, byte[] buf, int off, int len) throws IOException {
+            stages.incrementAndGet();
+            return delegate.stage(hash, buf, off, len);
+        }
+
+        @Override
+        public void sync(Staged staged) throws IOException {
+            int now = syncsInFlight.incrementAndGet();
+            maxSyncsInFlight.accumulateAndGet(now, Math::max);
+            try {
+                CountDownLatch gate = syncGate;
+                if (gate != null) {
+                    awaitOrFail(gate);
+                }
+                if (staged.hash().equals(failSyncOf)) {
+                    throw new IOException("simulated fsync failure for " + staged.hash());
+                }
+                delegate.sync(staged);
+            } finally {
+                syncsInFlight.decrementAndGet();
+            }
+        }
+
+        @Override public void publish(Staged staged) throws IOException { delegate.publish(staged); }
+        @Override public void discard(Staged staged) { delegate.discard(staged); }
         @Override public int deleteStagingOlderThan(Instant cutoff) throws IOException {
             return delegate.deleteStagingOlderThan(cutoff);
         }

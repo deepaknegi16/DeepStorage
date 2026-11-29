@@ -10,7 +10,29 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Content-defined chunking (opt-in) — `pending` · 2026-11-29
+### Pipelined blob fsyncs — `pending` · 2026-11-29
+
+- Measured first, as planned. With blob fsync removed entirely as a ceiling, fsync was ~45% of
+  upload time in both chunking modes. JDK 25's `force(true)` on macOS turned out to be a full
+  drive-cache flush (~5 ms per 4 MiB, against ~1.8 ms for a plain `fsync()`), so blobs were
+  genuinely durable and the cost genuine.
+- `BlobStore.put` is now `stage` → `sync` → `publish`. Ingest stages each new blob on the upload
+  thread (a page-cache copy, so the buffer is free at once), then syncs and publishes it on a
+  virtual thread while the next chunk arrives. At most 4 in flight per upload; repeats within an
+  upload are written once; the stripe is held only for the existence check and the rename.
+- The commit waits for every blob, so a `201` still never outlives its data. A failed fsync fails
+  the upload, and an aborted upload waits for its in-flight blobs before unwinding.
+- Measured on 256 MiB of new content through both services: fixed 0.78–0.79 s → 0.42 s;
+  content-defined 0.97–1.02 s → 0.59–0.62 s, near the fsync-free ceiling. Under heavy machine load
+  the gain shrinks, but it was never slower. Memory unchanged (`memory.sh`: 13–15 MiB live heap).
+- Not done: grouping fsyncs as a plain `fsync` per file plus one `F_FULLFSYNC` per upload, which
+  measured at ~half the per-file cost on macOS. It needs native calls and does not apply on Linux.
+- Bug caught by the new tests before commit: the in-flight bound allowed one staging file more
+  than documented, because a blob was staged before its slot was taken.
+- Verified: 324 automated tests (+6, and the pipeline tests repeated six times clean); `e2e.sh`
+  63/63; `durability.sh` 21/21 twice, including the `kill -9` mid-upload case; `memory.sh` 5/5.
+
+### Content-defined chunking (opt-in) — `984bc56` · 2026-11-29
 
 Roadmap item 5.
 
@@ -190,12 +212,10 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Group an upload's blob fsyncs.** Today each new chunk is written and fsynced on its own.
-   That is the likely cause of content-defined chunking's upload penalty (it makes ~1.8x the
-   chunks, and the chunker alone scans at ~1.6 GiB/s); measure the fsync share first.
-   Writing an upload's blobs, then fsyncing them together before the commit, keeps the guarantee
-   that a `201` never outlives its data. It is the precondition for making `content-defined`
-   the default.
+1. **Decide the chunking default.** With pipelining, content-defined uploads (0.59–0.62 s per
+   256 MiB) are faster than fixed uploads were before it, and a 1-byte edit stores 1 new blob
+   instead of 65. What remains against it: ~40% slower than pipelined fixed, and switching an
+   existing store forfeits dedup against content stored the old way. A product decision.
 2. **Multipart upload** (item 6), for very large objects over unreliable links.
 3. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
    replication.

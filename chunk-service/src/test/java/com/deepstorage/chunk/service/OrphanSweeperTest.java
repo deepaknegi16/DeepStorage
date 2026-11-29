@@ -235,6 +235,13 @@ class OrphanSweeperTest {
         @Override public Stream<String> hashes() throws IOException { return delegate.hashes(); }
         @Override public long size(String hash) throws IOException { return delegate.size(hash); }
         @Override public boolean quarantine(String hash) throws IOException { return delegate.quarantine(hash); }
+        @Override public boolean holds(String hash, long length) throws IOException { return delegate.holds(hash, length); }
+        @Override public Staged stage(String hash, byte[] buf, int off, int len) throws IOException {
+            return delegate.stage(hash, buf, off, len);
+        }
+        @Override public void sync(Staged staged) throws IOException { delegate.sync(staged); }
+        @Override public void publish(Staged staged) throws IOException { delegate.publish(staged); }
+        @Override public void discard(Staged staged) { delegate.discard(staged); }
         @Override public int deleteStagingOlderThan(Instant cutoff) throws IOException {
             return delegate.deleteStagingOlderThan(cutoff);
         }
