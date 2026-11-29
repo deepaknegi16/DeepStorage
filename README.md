@@ -74,6 +74,7 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 |---|---|---|
 | `deepstorage.storage.root` | `./data` | chunk-service: holds `blobs/` and `tmp/` |
 | `deepstorage.storage.chunk-size` | `4MB` | chunk-service. Changing it does not rewrite existing objects |
+| `deepstorage.storage.chunking` | `fixed` | chunk-service: `fixed`, or `content-defined` (FastCDC; `chunk-size` is then the maximum and must be a power of two) |
 | `deepstorage.metadata.engine` | `rocksdb` | chunk-service: `rocksdb` (persistent) or `memory` (lost on restart) |
 | `deepstorage.metadata.directory` | `<storage root>/metadata` | chunk-service |
 | `deepstorage.metadata.sync-writes` | `true` | chunk-service: fsync each metadata write before acknowledging it |
@@ -209,8 +210,20 @@ chunk 7 after `Content-Length` had already been sent.
   A missing blob can only be reported, not restored: there is no second copy to restore it from.
 - No authentication, no multipart upload, no replication. Only single byte ranges are served as
   `206`; a multi-range request gets the whole object.
-- Fixed-size chunking means inserting bytes near the start of an object re-chunks the rest.
-  `Chunker` is the seam for content-defined chunking.
+- **Fixed chunking is the default**, so an edited object re-chunks almost entirely. Set
+  `deepstorage.storage.chunking=content-defined` to cut where the content says instead:
+
+  | 256 MiB object, then a copy with 1 byte inserted at offset 1000 | `fixed` | `content-defined` |
+  |---|---|---|
+  | Blobs for the original | 64 | 113 |
+  | **Blobs the edited copy added** | **65** (all new) | **1** |
+  | Upload of 256 MiB of new content (6 runs) | 0.68–0.75 s | 1.00–1.05 s |
+  | Download of 1 GiB | same | same |
+
+  The trade-off is more, smaller chunks (average ~2.3 MiB at a 4 MiB maximum), and every new chunk
+  pays its own blob fsync, so uploads of new content are ~45% slower. Switching never touches
+  stored objects, but content already stored under one strategy does not dedup against uploads
+  under the other.
 - The servlet container normalises the request path before any application code runs, and its
   rules are the ones that apply: Tomcat rejects `//` and `%2F` in a path with 400, and resolves
   `.` and `..` segments away, so `PUT /objects/a/../b` stores key `b`. Send canonical keys. Key

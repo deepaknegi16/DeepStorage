@@ -10,7 +10,26 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Memory re-baselined; `scripts/memory.sh` — `pending` · 2026-11-29
+### Content-defined chunking (opt-in) — `pending` · 2026-11-29
+
+Roadmap item 5.
+
+- `ContentDefinedChunker`: FastCDC, a Gear rolling hash with level-2 normalized chunking. Enable
+  with `deepstorage.storage.chunking=content-defined`; `chunk-size` becomes the maximum (bounds
+  512 KiB / 2 MiB / 4 MiB at the default), so the per-upload buffer and upload memory are unchanged.
+- Measured end to end: after a 256 MiB object, a copy with one byte inserted at offset 1000 added
+  **1 blob**, against **65** with fixed chunking.
+- **Not the default**, deliberately: it makes ~1.8× as many chunks, and each new chunk pays its own
+  blob fsync, so uploads of new content take 1.00–1.05 s per 256 MiB against 0.68–0.75 s (six
+  runs). Downloads are unchanged, and the chunker itself scans at ~1.6 GiB/s. Switching also
+  forfeits dedup between content stored under the two strategies.
+- The Gear table, masks and bounds are frozen like an on-disk format; a golden test asserts exact
+  boundaries for a fixed input.
+- Range reads needed no change: they already locate offsets by blob length, and now have tests
+  at every variable chunk boundary.
+- Verified: 318 automated tests (+20); `e2e.sh` and `durability.sh` run with the default.
+
+### Memory re-baselined; `scripts/memory.sh` — `5f8a973` · 2026-11-29
 
 - Found why "23 MiB resident per process" stopped reproducing: it was never the real footprint.
   macOS `ps` RSS excludes compressed pages, so under memory pressure it under-reads. The same
@@ -171,10 +190,12 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Content-defined chunking** (roadmap item 5). A rolling-hash `Chunker`, so an insertion
-   re-chunks locally instead of shifting every later boundary. Range reads already locate offsets
-   by blob length, so they need no change; the codec needs none either, since an object records
-   its own chunk list.
+1. **Group an upload's blob fsyncs.** Today each new chunk is written and fsynced on its own.
+   That is the likely cause of content-defined chunking's upload penalty (it makes ~1.8x the
+   chunks, and the chunker alone scans at ~1.6 GiB/s); measure the fsync share first.
+   Writing an upload's blobs, then fsyncing them together before the commit, keeps the guarantee
+   that a `201` never outlives its data. It is the precondition for making `content-defined`
+   the default.
 2. **Multipart upload** (item 6), for very large objects over unreliable links.
 3. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
    replication.

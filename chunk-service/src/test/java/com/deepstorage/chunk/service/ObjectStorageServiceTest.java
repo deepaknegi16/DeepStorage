@@ -405,6 +405,93 @@ class ObjectStorageServiceTest {
         }
     }
 
+    /**
+     * The same service over a content-defined chunker, whose chunks vary in length. Range reads
+     * locate offsets by blob length rather than {@code offset / chunkSize}; this is where that
+     * design is actually exercised.
+     */
+    @Nested
+    @DisplayName("with content-defined chunking")
+    class ContentDefined {
+
+        private ObjectStorageService cdc;
+
+        @BeforeEach
+        void useContentDefinedChunker() {
+            cdc = new ObjectStorageService(new com.deepstorage.chunk.chunk.ContentDefinedChunker(256, 1024, 4096),
+                    blobs, metadata, Clock.fixed(NOW, ZoneOffset.UTC));
+        }
+
+        private ObjectMetadata store(String key, byte[] content) throws IOException {
+            return cdc.ingest(key, "application/octet-stream", new ByteArrayInputStream(content));
+        }
+
+        private byte[] range(String key, long offset, long length) throws IOException {
+            try (ObjectReadHandle handle = cdc.open(key).orElseThrow()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                handle.writeRange(out, offset, length);
+                return out.toByteArray();
+            }
+        }
+
+        @Test
+        @DisplayName("variable-length chunks round-trip byte for byte")
+        void roundTrips() throws IOException {
+            byte[] content = random(64 * 1024 + 3);
+            ObjectMetadata stored = store("report.bin", content);
+
+            assertTrue(stored.chunkHashes().size() > 10, "expected many chunks, got " + stored.chunkHashes().size());
+            assertArrayEquals(content, get(cdc, "report.bin"));
+        }
+
+        @Test
+        @DisplayName("a range matches the original at every variable chunk boundary")
+        void rangesAtEveryVariableBoundary() throws IOException {
+            byte[] content = random(24 * 1024 + 5);
+            ObjectMetadata stored = store("report.bin", content);
+            java.util.TreeSet<Integer> points = new java.util.TreeSet<>(List.of(0, content.length));
+            int boundary = 0;
+            for (String hash : stored.chunkHashes()) {
+                boundary += (int) blobs.size(hash);
+                for (int d = -1; d <= 1; d++) {
+                    int p = boundary + d;
+                    if (p >= 0 && p <= content.length) {
+                        points.add(p);
+                    }
+                }
+            }
+            assertEquals(content.length, boundary, "blob lengths must sum to the object size");
+
+            for (int start : points) {
+                for (int end : points.tailSet(start, true)) {
+                    assertArrayEquals(java.util.Arrays.copyOfRange(content, start, end),
+                            range("report.bin", start, end - start), "bytes [" + start + ", " + end + ")");
+                }
+            }
+        }
+
+        /** The dedup win in stored blobs, not just chunk hashes. */
+        @Test
+        @DisplayName("an edited copy stores only the few chunks around the edit")
+        void editedCopyStoresOnlyLocalChunks() throws IOException {
+            byte[] original = random(64 * 1024);
+            ObjectMetadata first = store("v1.bin", original);
+            long before = blobCount();
+            byte[] edited = new byte[original.length + 1];
+            System.arraycopy(original, 0, edited, 0, 500);
+            edited[500] = 1;
+            System.arraycopy(original, 500, edited, 501, original.length - 500);
+
+            store("v2.bin", edited);
+
+            long added = blobCount() - before;
+            assertTrue(added <= 3, "a 1-byte insert added " + added + " blobs to an object of "
+                    + first.chunkHashes().size() + " chunks");
+            assertArrayEquals(edited, get(cdc, "v2.bin"));
+            assertArrayEquals(original, get(cdc, "v1.bin"));
+        }
+    }
+
     /** Flips one byte in place, so the blob keeps its length and only a content check sees it. */
     private void corrupt(String hash, int position) throws IOException {
         Path blob = blobs.pathFor(hash);

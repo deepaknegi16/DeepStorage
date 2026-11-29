@@ -24,7 +24,7 @@ DeepStorage/
 ├── chunk-service/                Spring Boot app, :8081
 │   └── com.deepstorage.chunk
 │       ├── config/               StorageProperties, MetadataProperties, StorageConfig
-│       ├── chunk/                ChunkSink, Chunker, FixedSizeChunker
+│       ├── chunk/                ChunkSink, Chunker, FixedSizeChunker, ContentDefinedChunker
 │       ├── blob/                 BlobStore, FileSystemBlobStore
 │       ├── metadata/             MetadataStore, InMemoryMetadataStore,
 │       │                         RocksDbMetadataStore, MetadataCodec
@@ -162,6 +162,60 @@ create a blob for the empty string plus a refcount entry that nothing ever relea
 call producing identical hashes; granularities `{1, 7, 511, 1023, 1025, 4096}`; a
 `StallingInputStream` returning 0 mid-stream; reassembly equality; buffer-instance reuse; sink
 `IOException` propagation.
+
+### 3.1 `ContentDefinedChunker` — FastCDC
+
+Selected with `deepstorage.storage.chunking=content-defined`. Bounds derive from `chunk-size`,
+taken as the **maximum**: min = max/8, avg = max/2, so at 4 MiB that is 512 KiB / 2 MiB / 4 MiB.
+That keeps the one per-upload buffer at `chunk-size`, so upload memory is unchanged. `chunk-size`
+must be a power of two, since the average sets the mask width.
+
+```java
+int cutPoint(byte[] buf, int n) {               // n == max unless the stream ended
+    if (n <= min) return n;
+    long h = 0; int i = min;                     // the first min bytes are never hashed
+    for (; i < min(n, avg); i++) { h = (h << 1) + GEAR[buf[i]]; if ((h & maskS) == 0) return i + 1; }
+    for (; i < min(n, max); i++) { h = (h << 1) + GEAR[buf[i]]; if ((h & maskL) == 0) return i + 1; }
+    return min(n, max);
+}
+```
+
+- **Gear hash.** One shift and one add per byte; after 64 steps a byte has shifted out, so `h`
+  depends on the last 64 bytes only. `GEAR` is 256 SplitMix64 values from a fixed seed.
+- **Normalized chunking, level 2.** `maskS` has two more high bits than `log2(avg)` before the
+  average, and `maskL` two fewer after it. This pulls sizes towards `avg`. Measured mean on random
+  data is 1.14–1.15× avg, so ~2.3 MiB at the defaults. Cuts forced at `max` are rare on random
+  data (none in 64 MiB).
+- **Deterministic.** The buffer is topped up to `max` with `readNBytes` before each decision, and
+  the unconsumed tail slid to the front, so boundaries depend only on bytes.
+- **Frozen.** The table, masks and bounds decide every boundary. Changing them corrupts nothing,
+  since objects record their chunk lists, but new uploads would stop deduplicating against
+  everything stored. `goldenBoundaries` asserts exact chunk lengths for a fixed input.
+- **Repetitive content** never matches a mask, so zeros are cut at `max` into identical chunks
+  and still collapse to one blob.
+
+Measured end to end, both services, `-Xmx256m`:
+
+| 256 MiB object, then a copy with 1 byte inserted at offset 1000 | `fixed` | `content-defined` |
+|---|---|---|
+| Blobs for the original | 64 | 113 |
+| **Blobs the edited copy added** | **65** (all new) | **1** |
+| Upload of 256 MiB of new content (6 runs) | 0.68–0.75 s | 1.00–1.05 s |
+| Download of 1 GiB | same | same |
+
+The slowdown is the blob fsync: CDC makes ~1.8× as many chunks, and each new one is written and
+fsynced on its own. Scanning is not the cost: the chunker alone runs at ~1.6 GiB/s. That is why
+`fixed` stays the default. Batching an upload's blob fsyncs would remove most of the gap, and is
+the change to make before flipping the default.
+
+Range reads needed no change (§9.5): they locate offsets by blob length, and
+`rangesAtEveryVariableBoundary` checks every range ending on, before or after a variable boundary.
+
+**Tests:** `ContentDefinedChunkerTest` (17): frozen boundaries; a 1-byte insert sharing >95% of
+chunks where fixed chunking shares <5%; a deletion; bounds; the mean; independence from read
+granularity `{1, 7, 511, 4096, 100000}`; reassembly; empty and short streams; zeros; production
+bounds; invalid bounds; buffer reuse. Plus service-level round trip, every-boundary ranges, and an
+edited copy adding ≤3 blobs.
 
 ---
 
@@ -799,6 +853,7 @@ clearer and free of the converter's length quirk.
 |---|---|---|
 | `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
+| `ContentDefinedChunkerTest` | 17 | Frozen boundaries, edit locality against fixed chunking, bounds, mean size, read-granularity independence, zeros dedup |
 | `FileSystemBlobStoreTest` | 18 | Fan-out path, `size`, quarantine kept outside the swept tree, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
 | `MetadataStoreContractTest` | 43 **× 2 stores** | **Overwrite orphan set**, `isCommitted` ignoring pins, paging committed chunks and objects, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
 | `RocksDbMetadataStoreTest.Persistence` | 10 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock |
@@ -806,13 +861,13 @@ clearer and free of the converter's length quirk.
 | `RangeRequestTest` | 32 | RFC 9110 single ranges, suffixes, clamping, saturation, unsatisfiable cases, ignored forms, `If-Range` strong comparison |
 | `IntegrityScrubberTest` | 7 | Healthy, missing with affected objects, corrupt then repaired, pinned-only not expected, paging, disabled, throttle |
 | `OrphanSweeperTest` | 8 | Reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
-| `ObjectStorageServiceTest` | 29 | Real chunker + blob store + KV together: round trip, dangling-reference verdict, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
+| `ObjectStorageServiceTest` | 32 | Real chunker + blob store + KV together: round trip, the same under content-defined chunking incl. ranges at every variable boundary and an edited copy adding ≤3 blobs, dangling-reference verdict, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
 | `ApiExceptionHandlerTest` (both services) | 2 + 3 | A failure after the response is committed is rethrown so the connection aborts |
 | `InternalObjectControllerIntegrationTest` | 15 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range`, a corrupt chunk aborting the download, the scrub endpoint |
 | `ObjectControllerTest` | 15 | Routing, key capture, HEAD not downloading, route precedence, error forwarding, `Range`/`If-Range` passed through |
 | `ChunkServiceClientTest` | 3 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range` |
-| **Total automated** | **298** | |
+| **Total automated** | **318** | |
 | `scripts/e2e.sh` | 63 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload, a scrub finding unread damage |
 | `scripts/memory.sh` | 5 checks | Both services under `-Xmx256m`: 3 GiB of round trips byte-identical, no OOM, live heap under 64 MiB |
 | `scripts/durability.sh` | 21 checks | Restarts chunk-service; asserts recovery; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
@@ -891,6 +946,7 @@ not reach.
 | `deepstorage.scrub.enabled` | `true` | Integrity scrub on a schedule (§8.6) |
 | `deepstorage.scrub.initial-delay` / `interval` | `1h` / `24h` | Before the first scrub, and between the end of one and the start of the next |
 | `deepstorage.scrub.max-read-rate` | `64MB` | Per second; `0` removes the ceiling |
+| `deepstorage.storage.chunking` | `fixed` | Or `content-defined` (§3.1); `chunk-size` is then the maximum and must be a power of two |
 | `deepstorage.storage.chunk-size` | `4MB` | Spring `DataSize`, binary units. Changing it does not rewrite existing objects — each records its own chunk list, so old objects keep reading correctly |
 | `server.tomcat.max-swallow-size` | `-1` | §10 |
 | `server.tomcat.threads.max` | `32` | §10 |

@@ -22,6 +22,11 @@ deepstorage:
   storage:
     root: ./data
     chunk-size: 4MB
+    # fixed: cut every chunk-size bytes. content-defined: FastCDC, cut where the content says,
+    # so inserting bytes re-chunks only locally; chunk-size is then the maximum (average 2 MB,
+    # minimum 512 KB at 4MB) and must be a power of two. Switching does not touch stored objects,
+    # but new uploads stop deduplicating against content stored under the other strategy.
+    chunking: fixed
   metadata:
     # rocksdb (persistent, the default) or memory (lost on restart, for throwaway runs only).
     engine: rocksdb

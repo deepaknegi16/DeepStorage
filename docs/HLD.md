@@ -109,7 +109,7 @@ behind an interface:
 
 | Interface | M1 implementation | Responsibility |
 |---|---|---|
-| `Chunker` | `FixedSizeChunker` | Split a stream into 4 MiB chunks |
+| `Chunker` | `FixedSizeChunker` (default) or `ContentDefinedChunker` | Split a stream into 4 MiB chunks, or FastCDC chunks of 512 KiB–4 MiB |
 | `BlobStore` | `FileSystemBlobStore` | Store/retrieve/unlink chunks by content hash |
 | `MetadataStore` | `RocksDbMetadataStore` (default), `InMemoryMetadataStore` | Object metadata + chunk reference counts |
 
@@ -336,7 +336,7 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 | Corruption is detected, not corrected | The scrub (daily) or a read finds it; a corrupt chunk then fails every read of the objects using it until its content is uploaded again, and a missing one can only be reported; the partial edge chunks of a range are not verified | Replication, so a corrupt copy can be replaced from a good one |
 | Crash leftovers wait for the sweep | A crash between writing a blob and committing its object leaves the blob on disk until the next orphan sweep (hourly by default) | Run the sweep on demand; it is idempotent and safe under load |
 | No parent-directory fsync | A crash right after a blob's atomic rename can lose the directory entry | Java exposes no portable primitive; needs a JNI or external call |
-| Fixed-size chunking | Inserting bytes near the start re-chunks the rest | Content-defined chunking behind `Chunker` |
+| Fixed chunking by default | Inserting bytes near the start re-chunks the rest | `chunking=content-defined`, at ~45% slower uploads of new content (more chunks, each fsynced) |
 | No auth | Anyone reachable can read and write | Gateway auth at data-service |
 | Container path normalisation | Tomcat rejects `//` and `%2F`, resolves `.`/`..`, so `PUT /objects/a/../b` stores key `b` | Documented; send canonical keys |
 
@@ -357,7 +357,10 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 4. ~~**Range reads**~~ — **done.** Offsets are located by the lengths of the blobs before the
    range, not by `offset / chunkSize`, so this keeps working when content-defined chunking makes
    chunks variable. The last 1 MiB of a 1 GiB object returns in ~5 ms against ~1 s for the whole.
-5. **Content-defined chunking** — a rolling-hash `Chunker` so edits only re-chunk locally.
+5. ~~**Content-defined chunking**~~ — **done, opt-in.** FastCDC with normalized chunking,
+   `deepstorage.storage.chunking=content-defined`. A 1-byte insert into a 256 MiB object stores
+   1 new blob instead of 65. Not the default: it makes ~1.8× as many chunks, so uploads of new
+   content are ~45% slower, and switching forfeits dedup against content stored the other way.
 6. **Multipart upload** — required for very large objects over unreliable links.
 7. **Shared metadata tier** — the real fix for single-instance: a networked metadata service or
    key-space sharding, which is also the precondition for replication.
@@ -370,14 +373,14 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 
 | Layer | Coverage |
 |---|---|
-| Unit (244 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired; the orphan sweep's reclaim, keep and refuse decisions; RFC 9110 range parsing and every range ending on a chunk boundary; corrupt and truncated chunks failing the read, quarantined, and repaired by re-upload; the scrub's missing, corrupt, paging and throttling behaviour |
+| Unit (264 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired; the orphan sweep's reclaim, keep and refuse decisions; RFC 9110 range parsing and every range ending on a chunk boundary; corrupt and truncated chunks failing the read, quarantined, and repaired by re-upload; the scrub's missing, corrupt, paging and throttling behaviour; FastCDC frozen boundaries, edit locality against fixed chunking, bounds, read-granularity independence, and ranges at every variable chunk boundary |
 | Slice and client (21) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding; `Range`/`If-Range` forwarded and `206`/`416` relayed; a committed response aborted rather than given a problem body |
 | Integration (15) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json, the sweep endpoint, every kind of range answer, a corrupt chunk aborting the download, the scrub endpoint |
 | End-to-end (63 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling, ranges across a chunk boundary, a flipped byte failing the download through both hops and repaired by re-upload; a scrub finding a corrupt and a missing blob nobody had read |
 | Durability (21 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive; **`kill -9` mid-upload, restart, and the sweep reclaims exactly the stranded blobs**; a second instance refuses the same root |
 | Memory (5 checks) | `scripts/memory.sh`: 2 GiB and 1 GiB round trips under 256 MiB heaps, byte-identical, no OOM, live heap under 64 MiB per process afterwards (measured 13–15 MiB) |
 
-**298 automated tests plus 89 script checks, all passing.** See [LLD](LLD.md) §11 for the
+**318 automated tests plus 89 script checks, all passing.** See [LLD](LLD.md) §11 for the
 test-by-test breakdown.
 
 The contract suite is the strongest evidence that adding persistence changed nothing observable:

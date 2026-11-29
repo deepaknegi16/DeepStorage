@@ -3,6 +3,7 @@ package com.deepstorage.chunk.config;
 import com.deepstorage.chunk.blob.BlobStore;
 import com.deepstorage.chunk.blob.FileSystemBlobStore;
 import com.deepstorage.chunk.chunk.Chunker;
+import com.deepstorage.chunk.chunk.ContentDefinedChunker;
 import com.deepstorage.chunk.chunk.FixedSizeChunker;
 import com.deepstorage.chunk.metadata.InMemoryMetadataStore;
 import com.deepstorage.chunk.metadata.MetadataStore;
@@ -25,7 +26,10 @@ public class StorageConfig {
 
     @Bean
     Chunker chunker(StorageProperties properties) {
-        return new FixedSizeChunker(properties.chunkSizeBytes());
+        return switch (properties.chunking()) {
+            case FIXED -> new FixedSizeChunker(properties.chunkSizeBytes());
+            case CONTENT_DEFINED -> ContentDefinedChunker.forMaxChunkSize(properties.chunkSizeBytes());
+        };
     }
 
     @Bean
