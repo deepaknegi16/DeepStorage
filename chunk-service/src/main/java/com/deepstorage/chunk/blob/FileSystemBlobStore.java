@@ -38,12 +38,15 @@ public final class FileSystemBlobStore implements BlobStore {
 
     private final Path blobsDir;
     private final Path tmpDir;
+    private final Path quarantineDir;
 
     public FileSystemBlobStore(Path root) throws IOException {
         this.blobsDir = root.resolve("blobs");
         // Deliberately under the same root: ATOMIC_MOVE only works within one filesystem, and
         // the system temp directory is frequently a different one.
         this.tmpDir = root.resolve("tmp");
+        // Outside blobs/, so neither reads nor the orphan sweep ever see a quarantined file.
+        this.quarantineDir = root.resolve("quarantine");
         Files.createDirectories(blobsDir);
         Files.createDirectories(tmpDir);
         log.info("Blob store ready at {}", root.toAbsolutePath());
@@ -104,6 +107,25 @@ public final class FileSystemBlobStore implements BlobStore {
     @Override
     public InputStream openRead(String hash) throws IOException {
         return Files.newInputStream(pathFor(hash), StandardOpenOption.READ);
+    }
+
+    @Override
+    public boolean quarantine(String hash) throws IOException {
+        Path source = pathFor(hash);
+        Files.createDirectories(quarantineDir);
+        // Timestamped, so a blob corrupted again after being repaired does not overwrite the
+        // evidence from the first time.
+        Path target = quarantineDir.resolve(hash + "." + System.currentTimeMillis());
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+            return true;
+        } catch (java.nio.file.NoSuchFileException e) {
+            return false;
+        }
+    }
+
+    public Path quarantineDir() {
+        return quarantineDir;
     }
 
     @Override

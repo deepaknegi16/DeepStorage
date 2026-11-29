@@ -405,6 +405,94 @@ class ObjectStorageServiceTest {
         }
     }
 
+    /** Flips one byte in place, so the blob keeps its length and only a content check sees it. */
+    private void corrupt(String hash, int position) throws IOException {
+        Path blob = blobs.pathFor(hash);
+        byte[] bytes = Files.readAllBytes(blob);
+        bytes[position] ^= 0x01;
+        Files.write(blob, bytes);
+    }
+
+    private long quarantined() throws IOException {
+        if (!Files.isDirectory(blobs.quarantineDir())) {
+            return 0;
+        }
+        try (Stream<Path> files = Files.list(blobs.quarantineDir())) {
+            return files.count();
+        }
+    }
+
+    /**
+     * Bit rot the write path cannot see: same length, different bytes. The read must fail rather
+     * than hand corrupt bytes over as a complete object, and the blob must be moved aside so the
+     * next upload of that content can repair it — a length check alone would keep it forever.
+     */
+    @Test
+    @DisplayName("a corrupt chunk fails the read, is quarantined, and is repaired by re-uploading its content")
+    void corruptChunkIsDetectedQuarantinedAndRepaired() throws Exception {
+        byte[] content = random(3 * CHUNK);
+        ObjectMetadata stored = put("report.bin", content);
+        String bad = stored.chunkHashes().get(1);
+        corrupt(bad, 100);
+
+        CorruptChunkException thrown = assertThrows(CorruptChunkException.class, () -> get("report.bin"));
+        assertEquals(bad, thrown.hash());
+        assertFalse(blobs.exists(bad), "the corrupt blob must be moved out of the store");
+        assertEquals(1, quarantined(), "and kept for inspection");
+
+        put("copy.bin", content);   // the same content, uploaded again by anyone
+
+        assertArrayEquals(content, get("report.bin"), "the re-upload must have repaired the original object");
+    }
+
+    @Test
+    @DisplayName("a truncated chunk is caught on read, not just at the next upload")
+    void truncatedChunkFailsTheRead() throws Exception {
+        ObjectMetadata stored = put("report.bin", random(2 * CHUNK));
+        String hash = stored.chunkHashes().getFirst();
+        Files.write(blobs.pathFor(hash), new byte[CHUNK / 2]);
+
+        assertThrows(CorruptChunkException.class, () -> get("report.bin"));
+    }
+
+    @Test
+    @DisplayName("a range that covers a corrupt chunk whole is verified and fails")
+    void rangeCoveringACorruptChunkFails() throws Exception {
+        ObjectMetadata stored = put("report.bin", random(3 * CHUNK));
+        corrupt(stored.chunkHashes().get(1), 7);
+
+        assertThrows(CorruptChunkException.class, () -> getRange("report.bin", CHUNK, CHUNK));
+    }
+
+    /**
+     * The documented limit: verifying a chunk the range enters partway would mean reading all of
+     * it, so those bytes are sent unchecked. This test pins that trade-off, so changing it is a
+     * decision rather than an accident.
+     */
+    @Test
+    @DisplayName("a range inside part of a corrupt chunk is served unverified")
+    void partialChunkIsNotVerified() throws Exception {
+        byte[] content = random(3 * CHUNK);
+        ObjectMetadata stored = put("report.bin", content);
+        corrupt(stored.chunkHashes().get(1), 100);
+
+        byte[] slice = getRange("report.bin", CHUNK + 50, 100);
+
+        assertEquals((byte) (content[CHUNK + 100] ^ 0x01), slice[50], "the flipped byte is sent as stored");
+        assertTrue(blobs.exists(stored.chunkHashes().get(1)), "nothing was detected, so nothing moved");
+    }
+
+    @Test
+    @DisplayName("quarantine re-checks the file and leaves an intact blob alone")
+    void quarantineLeavesIntactBlob() throws Exception {
+        ObjectMetadata stored = put("report.bin", random(CHUNK));
+        String hash = stored.chunkHashes().getFirst();
+
+        assertFalse(service.quarantineIfCorrupt(hash));
+        assertTrue(blobs.exists(hash));
+        assertEquals(0, quarantined());
+    }
+
     /**
      * An unlink acts on an orphan list that was true when the metadata store produced it and may
      * be stale by the time the blob is removed: the store's lock is released in between, and an
@@ -628,6 +716,7 @@ class ObjectStorageServiceTest {
         @Override public InputStream openRead(String hash) throws IOException { return delegate.openRead(hash); }
         @Override public Stream<String> hashes() throws IOException { return delegate.hashes(); }
         @Override public long size(String hash) throws IOException { return delegate.size(hash); }
+        @Override public boolean quarantine(String hash) throws IOException { return delegate.quarantine(hash); }
         @Override public int deleteStagingOlderThan(Instant cutoff) throws IOException {
             return delegate.deleteStagingOlderThan(cutoff);
         }

@@ -1,6 +1,7 @@
 package com.deepstorage.chunk.web;
 
 import com.deepstorage.common.api.ObjectKeys.InvalidObjectKeyException;
+import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -34,9 +35,19 @@ class ApiExceptionHandler {
     /**
      * A storage-side I/O failure. Also catches a client that disconnects mid-upload, which is
      * routine rather than exceptional, so it is logged without a stack trace at warn level.
+     *
+     * <p>If the response is already committed &mdash; a download that failed mid-stream, such as
+     * on a corrupt chunk &mdash; no status or body can be sent any more. Rethrowing lets the
+     * container abort the connection, so the client sees a body shorter than its declared
+     * {@code Content-Length} and fails the download; writing a problem body there would only
+     * fail again, with a converter error that buries the real cause.
      */
     @ExceptionHandler(IOException.class)
-    ProblemDetail handleIoFailure(IOException e) {
+    ProblemDetail handleIoFailure(IOException e, HttpServletResponse response) throws IOException {
+        if (response.isCommitted()) {
+            log.warn("I/O failure after the response was committed; aborting it: {}", e.toString());
+            throw e;
+        }
         log.warn("I/O failure while serving a storage request: {}", e.toString());
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(
                 HttpStatus.INTERNAL_SERVER_ERROR, "Storage I/O failure");

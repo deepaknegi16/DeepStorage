@@ -10,7 +10,27 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Range reads — `pending` · 2026-11-29
+### Verify chunks on read, quarantine corrupt ones — `pending` · 2026-11-29
+
+- Every chunk a download reads in full is hashed as it streams and checked against its hash.
+  A mismatch aborts the response: `Content-Length` is already sent, so the client sees a short
+  body and fails the download rather than accepting corrupt bytes as complete.
+- A corrupt blob is re-checked under its stripe and moved to `<root>/quarantine/`. That matters
+  because the write path's intact check is length-only: without quarantine, a bit-flipped blob
+  would survive every re-upload. Now the next upload of that content writes a good copy and
+  repairs every object using it.
+- Not verified: the first and last chunk of a range, where the range covers only part of them.
+  Verifying those would mean reading up to 8 MiB extra for a few bytes; a test pins the trade-off.
+- Cost on a full read is within measurement noise (1 GiB: 1.03–1.13 s against 1.02–1.05 s), so
+  verification is always on.
+- Fixed along the way: once a download failed mid-stream, both services' exception handlers tried
+  to write a problem body onto the committed response and failed with a converter error. data-service
+  also logged the abort at ERROR as "chunk-service is unreachable", which it was not. Both now log one
+  accurate WARN and rethrow, so the connection is aborted on each hop.
+- Verified: 281 automated tests (+12); `e2e.sh` 55/55 (+6: a flipped byte fails the download through
+  both services, is quarantined, and is repaired by re-upload); `durability.sh` 21/21.
+
+### Range reads — `c94a6ee` · 2026-11-29
 
 Roadmap item 4.
 
@@ -120,17 +140,15 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Verify chunk hashes on read.** The write path now catches only truncation; bit rot in a
-   stored blob goes undetected. The read path already streams every byte, so hashing there is
-   cheap, though a mismatch after `Content-Length` is sent can only abort the response. Range
-   reads complicate it: a hash covers a whole chunk, so a range that starts or ends inside one
-   must either read the whole edge chunk to verify it or skip verification for that part.
-2. **Dangling-reference check.** The reverse of the sweep: committed chunk lists pointing at blobs
-   that are missing (the parent-directory fsync gap can cause this). Report, not repair — there
-   is nothing to repair it from until replication exists.
-3. **Re-baseline resident memory.** The README's "23 MiB per process" no longer reproduces: on
+1. **Integrity scrub.** Combines the dangling-reference check with verification at rest: walk
+   committed chunk lists, report blobs that are missing (the parent-directory fsync gap can cause
+   this), and hash the blobs that exist, quarantining corrupt ones. Today corruption is found only
+   when someone reads the object; a scrub finds it before then. Report, not repair: there is
+   nothing to repair from until replication exists. Reuses the sweep's scheduling and endpoint
+   pattern, and needs a metadata iteration API the store does not have yet.
+2. **Re-baseline resident memory.** The README's "23 MiB per process" no longer reproduces: on
    2026-11-29 *both* this build and the previous one sat at 200–300 MiB RSS (within the 256 MiB
    heap cap, no OOM) on the same workload that measured 32 MiB on 2026-10-24. The environment
    changed, not the code; find out what before quoting a number again.
-4. Then the rest of the roadmap in [docs/HLD.md](docs/HLD.md) §8: content-defined chunking,
+3. Then the rest of the roadmap in [docs/HLD.md](docs/HLD.md) §8: content-defined chunking,
    multipart upload, a shared metadata tier, replication, an S3-compatible surface.

@@ -124,6 +124,26 @@ check "Tomcat rejects a percent-encoded slash"   "$(code -X PUT --data-binary x 
 check "a dot segment is normalised, not stored"  "$(code -X PUT --data-binary x -H 'Content-Type: application/octet-stream' "$EDGE/objects/dots/a/../b")" 201
 check "the normalised key is what landed"        "$(curl -sS "$EDGE/objects?prefix=dots/&limit=10" | grep -c '"key":"dots/b"')" 1
 
+section "a corrupt chunk fails the download and is repaired by re-upload"
+if [ "$have_root" = 1 ]; then
+  # The second 4 MiB chunk of in.bin, flipped by one byte in place: same length, so only a
+  # content check on read can see it.
+  h=$(dd if="$W/in.bin" bs=4194304 skip=1 count=1 status=none | shasum -a 256 | awk '{print $1}')
+  blob="$ROOT/blobs/${h:0:2}/${h:2:2}/$h"
+  printf '\x00' | dd of="$blob" bs=1 seek=12345 conv=notrunc status=none
+  curl -sS -o "$W/bad.bin" "$EDGE/objects/docs/report.bin" 2>/dev/null; rc=$?
+  check "curl reports the download incomplete"   "$([ "$rc" -ne 0 ] && echo yes || echo no)" yes
+  check "the corrupt blob left the store"        "$([ -f "$blob" ] && echo present || echo gone)" gone
+  check "and was kept in quarantine"             "$(ls "$ROOT/quarantine" | grep -c "^$h\.")" 1
+  check "re-uploading the content is 201"        "$(upload repair/again.bin "$W/in.bin")" 201
+  curl -sS -o "$W/fixed.bin" "$EDGE/objects/docs/report.bin"
+  # docs/report.bin holds in2.bin by now (the overwrite above); it shares the corrupted chunk.
+  check "the original object reads intact again" "$(digest "$W/fixed.bin")" "$(digest "$W/in2.bin")"
+  check "DELETE repair/again.bin"                "$(code -X DELETE "$EDGE/objects/repair/again.bin")" 204
+else
+  printf '  skip corruption checks (no storage root)\n'
+fi
+
 section "delete reclaims every blob"
 for k in docs/report.bin docs/report-chunked.bin copies/again.bin zeros.bin empty.txt dots/b; do
   check "DELETE $k" "$(code -X DELETE "$EDGE/objects/$k")" 204

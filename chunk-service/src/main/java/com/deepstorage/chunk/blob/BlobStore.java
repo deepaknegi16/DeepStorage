@@ -50,6 +50,18 @@ public interface BlobStore {
     boolean deleteIfExists(String hash) throws IOException;
 
     /**
+     * Moves the blob out of the store, keeping its bytes for inspection, so that the next
+     * {@link #put} of its content writes a fresh copy. Used for a blob whose content no longer
+     * matches its hash.
+     *
+     * <p>Same precondition as {@link #put}: the caller must exclude a concurrent write of the
+     * same hash.
+     *
+     * @return false if the blob was already gone
+     */
+    boolean quarantine(String hash) throws IOException;
+
+    /**
      * Every stored blob's hash, for the orphan sweep. Weakly consistent: blobs written or deleted
      * during the scan may or may not appear. Only files that are exactly where a blob of their
      * name belongs are reported, so a stray file in the blob tree is never mistaken for a blob.

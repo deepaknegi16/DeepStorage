@@ -3,6 +3,7 @@ package com.deepstorage.data.web;
 import com.deepstorage.common.api.ObjectKeys.InvalidObjectKeyException;
 import com.deepstorage.data.client.UpstreamProblemException;
 import com.deepstorage.data.web.ObjectController.UnsupportedUploadEncodingException;
+import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -46,9 +47,21 @@ class ApiExceptionHandler {
         return problem;
     }
 
-    /** chunk-service unreachable, or the connection died mid-transfer. */
+    /**
+     * chunk-service unreachable, or the connection died mid-transfer.
+     *
+     * <p>Once the response is committed, the failure is a download that storage aborted partway,
+     * most often deliberately, on a corrupt chunk. Storage is reachable, so saying otherwise
+     * would mislead whoever reads the log. No status can be sent any more, so the exception is
+     * rethrown and the container aborts this connection too, which passes the truncation on to
+     * the client instead of ending the body cleanly.
+     */
     @ExceptionHandler(ResourceAccessException.class)
-    ProblemDetail handleStorageUnreachable(ResourceAccessException e) {
+    ProblemDetail handleStorageUnreachable(ResourceAccessException e, HttpServletResponse response) {
+        if (response.isCommitted()) {
+            log.warn("Storage aborted a response mid-transfer; aborting it here too: {}", e.toString());
+            throw e;
+        }
         log.error("chunk-service is unreachable: {}", e.toString());
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(
                 HttpStatus.BAD_GATEWAY, "Storage is unavailable");
@@ -56,9 +69,17 @@ class ApiExceptionHandler {
         return problem;
     }
 
-    /** Most often the caller disconnecting mid-transfer: routine, so logged without a stack trace. */
+    /**
+     * Most often the caller disconnecting mid-transfer: routine, so logged without a stack trace.
+     * After the response is committed nothing more can be sent, so the exception is rethrown and
+     * the connection aborted rather than a problem body attempted.
+     */
     @ExceptionHandler(IOException.class)
-    ProblemDetail handleIoFailure(IOException e) {
+    ProblemDetail handleIoFailure(IOException e, HttpServletResponse response) throws IOException {
+        if (response.isCommitted()) {
+            log.warn("I/O failure after the response was committed; aborting it: {}", e.toString());
+            throw e;
+        }
         log.warn("I/O failure while proxying a request: {}", e.toString());
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(
                 HttpStatus.INTERNAL_SERVER_ERROR, "Transfer failed");

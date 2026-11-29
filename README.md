@@ -87,7 +87,7 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 
 ```bash
 ./mvnw verify                      # 185 unit, slice, and integration tests
-scripts/e2e.sh                     # 49 checks against two running services
+scripts/e2e.sh                     # 55 checks against two running services
 scripts/durability.sh              # 21 checks: metadata survives a restart; a kill -9 mid-upload is swept clean
 ```
 
@@ -192,6 +192,11 @@ chunk 7 after `Content-Length` had already been sent.
   default, or `POST /internal/maintenance/sweep` on chunk-service). The sweep refuses to run if
   the metadata store is empty while blobs exist, since that usually means a misconfigured metadata
   directory; such blobs need removing by hand.
+- **Reads verify chunks, but cannot un-send them.** Every chunk a download reads in full is
+  hashed as it streams; a mismatch aborts the response (the client sees a body shorter than its
+  `Content-Length`) and moves the blob to `<root>/quarantine/`, so the next upload of that content
+  repairs it. Until then, objects using that chunk fail to read. The first and last chunk of a
+  range, when the range covers them only partly, are sent unverified.
 - No authentication, no multipart upload, no replication. Only single byte ranges are served as
   `206`; a multi-range request gets the whole object.
 - Fixed-size chunking means inserting bytes near the start of an object re-chunks the rest.

@@ -37,7 +37,7 @@ DeepStorage/
 │       ├── client/               ChunkServiceClient, UpstreamProblemException
 │       └── web/                  ObjectController, ApiExceptionHandler
 └── scripts/
-    ├── e2e.sh                    49 checks against two running services
+    ├── e2e.sh                    55 checks against two running services
     └── durability.sh             21 checks; restarts and kills chunk-service itself
 ```
 
@@ -171,6 +171,7 @@ Layout under `deepstorage.storage.root`:
 ```
 <root>/blobs/ab/cd/abcd…<64 hex>     one file per chunk
 <root>/tmp/<hash>.<uuid>.tmp         write staging
+<root>/quarantine/<hash>.<millis>    blobs whose content failed verification on read (§8.3)
 ```
 
 `put` sequence:
@@ -192,7 +193,8 @@ Why each detail:
   with exactly `len` bytes it returns `false` without writing. Content addressing makes the length
   check sufficient against everything except on-disk damage, and the damage the write path can
   cheaply catch is truncation — a wrong length is logged at WARN and rewritten. Bit rot needs a
-  content check, which belongs on the read path. This reverses the original "always write" choice:
+  content check, which is on the read path (§8.3): a corrupt blob found there is quarantined,
+  which makes it absent, and the next `put` then writes it. This reverses the original "always write" choice:
   that choice cost a full fsync per duplicate chunk, which became the dominant upload cost once
   metadata dropped to one fsync per object.
 - **The skip relies on the caller.** Between the `stat` and the upload's commit, nothing may unlink
@@ -448,6 +450,7 @@ Four things worth naming:
 | `blobs.put` fails | Same path |
 | `commit` throws | Same path — nothing was installed |
 | `unwind` itself throws | Caught and logged at ERROR. It runs while an exception is already propagating; letting a second escape would replace the original cause |
+| A chunk fails verification on read | Response aborted mid-body on both hops; blob quarantined after a re-check under its stripe; objects using it fail to read until the content is uploaded again |
 | `unlinkOrphans` fails (including the re-check) | Logged at ERROR, request still succeeds. Metadata has already forgotten the chunk, so nothing can reach it — this leaks disk space but corrupts nothing |
 
 **Tests:** `failedUploadLeavesNothingBehind`, `failedOverwriteLeavesPreviousVersionIntact`,
@@ -543,6 +546,37 @@ public interface ObjectReadHandle extends AutoCloseable {
 The handle exists so the service never imports the servlet API: the controller decides headers
 and destination. `openReadSurvivesConcurrentDelete` deletes the object *while the handle is
 open*, then asserts the bytes still stream correctly and the blobs are reclaimed on close.
+
+**Verification.** `writeRange` hashes every chunk it reads from its first byte, and checks the
+hash once it reaches the chunk's end: either the copy stopped short of its limit, or one more
+`read()` returns EOF. A mismatch is a `CorruptChunkException`:
+
+1. Logged at ERROR with the key, the hash, and what the bytes actually hash to.
+2. `quarantineIfCorrupt(hash)` takes the hash's stripe, **re-reads the whole file** and moves it
+   to `<root>/quarantine/` only if it still mismatches. The re-check covers a `put` that
+   repaired the blob since, and guards against the reader's own verdict being wrong. Moving a
+   good blob would make every object using it unreadable.
+3. The exception propagates mid-stream. Both services' exception handlers see a committed
+   response and rethrow rather than attempt a problem body, so the container aborts the
+   connection on each hop. The client receives fewer bytes than `Content-Length` declared, and
+   curl reports `(18) transfer closed with N bytes remaining`.
+
+Why abort rather than refuse: by the time the bad chunk's last byte is read, its earlier bytes
+are already on the wire. Refusing before sending would mean buffering each chunk, 4 MiB per
+concurrent download, which the 256 MiB heap cannot carry beside the upload buffers. Or it would
+mean reading every chunk twice. Truncation is the standard way HTTP signals a failed body once
+headers are sent.
+
+Why quarantine: the write path's intact check is a length check (§4), so a bit-flipped blob of
+the right length would otherwise survive every re-upload. Once quarantined it is absent, so the
+next upload of the same content writes a good copy, and every object referencing it reads again.
+The bytes are kept, with a timestamp, as evidence.
+
+What is not verified: a chunk a range enters or leaves partway. Verifying it would mean reading
+all of it, up to 8 MiB extra for a range of a few bytes. `partialChunkIsNotVerified` pins this so
+changing it is a decision. Cost of verification on a full read: within measurement noise (1 GiB
+in ~1.03–1.13 s against ~1.02–1.05 s without), as SHA-256 keeps pace with the copy, so there is
+no switch to turn it off.
 
 ---
 
@@ -720,19 +754,20 @@ clearer and free of the converter's length quirk.
 |---|---|---|
 | `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
-| `FileSystemBlobStoreTest` | 17 | Fan-out path, `size`, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
+| `FileSystemBlobStoreTest` | 18 | Fan-out path, `size`, quarantine kept outside the swept tree, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
 | `MetadataStoreContractTest` | 39 **× 2 stores** | **Overwrite orphan set**, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
 | `RocksDbMetadataStoreTest.Persistence` | 10 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock |
 | `MetadataCodecTest` | 25 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records |
 | `RangeRequestTest` | 32 | RFC 9110 single ranges, suffixes, clamping, saturation, unsatisfiable cases, ignored forms, `If-Range` strong comparison |
 | `OrphanSweeperTest` | 8 | Reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
-| `ObjectStorageServiceTest` | 23 | Real chunker + blob store + KV together: round trip, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
+| `ObjectStorageServiceTest` | 28 | Real chunker + blob store + KV together: round trip, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
-| `InternalObjectControllerIntegrationTest` | 13 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range` |
+| `ApiExceptionHandlerTest` (both services) | 2 + 3 | A failure after the response is committed is rethrown so the connection aborts |
+| `InternalObjectControllerIntegrationTest` | 14 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range`, a corrupt chunk aborting the download |
 | `ObjectControllerTest` | 15 | Routing, key capture, HEAD not downloading, route precedence, error forwarding, `Range`/`If-Range` passed through |
 | `ChunkServiceClientTest` | 3 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range` |
-| **Total automated** | **269** | |
-| `scripts/e2e.sh` | 49 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices |
+| **Total automated** | **281** | |
+| `scripts/e2e.sh` | 55 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload |
 | `scripts/durability.sh` | 21 checks | Restarts chunk-service; asserts recovery; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
 
 Three deliberate choices about *how* these test:
@@ -782,7 +817,7 @@ not reach.
 | Property | Default | Notes |
 |---|---|---|
 | `server.port` | `8081` | |
-| `deepstorage.storage.root` | `./data` | Holds `blobs/`, `tmp/` and `metadata/` |
+| `deepstorage.storage.root` | `./data` | Holds `blobs/`, `tmp/`, `quarantine/` and `metadata/` |
 | `deepstorage.metadata.engine` | `rocksdb` | Or `memory`, which logs a warning because a restart then orphans every blob |
 | `deepstorage.metadata.directory` | `<root>/metadata` | So a node's whole state lives under one root |
 | `deepstorage.metadata.sync-writes` | `true` | fsync each metadata write before acknowledging it — one per uploaded object; pins are never written |

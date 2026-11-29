@@ -208,8 +208,45 @@ public class ObjectStorageService {
         }
     }
 
-    /** Copies until {@code limit} bytes or end of stream, whichever is first. */
-    private static long copyAtMost(InputStream in, OutputStream out, long limit) throws IOException {
+    /**
+     * Moves {@code hash}'s blob to quarantine if, re-read in full under its stripe, its content
+     * does not match its hash.
+     *
+     * <p>The re-check matters twice over. A put of the same content may have repaired the blob
+     * since the reader saw bad bytes, and the stripe keeps a put from landing mid-check. And the
+     * reader's verdict could in principle be wrong; moving a good blob would make every object
+     * referencing it unreadable, so the decision is made again from the file itself.
+     *
+     * <p>Quarantine rather than delete: the bytes are evidence of what went wrong, and either way
+     * the hash is now absent, so the next upload of that content writes it afresh.
+     *
+     * @return true if the blob was corrupt and has been moved
+     */
+    public boolean quarantineIfCorrupt(String hash) throws IOException {
+        ReentrantLock lock = chunkLocks.lockFor(hash);
+        lock.lock();
+        try {
+            MessageDigest digest = newSha256();
+            try (InputStream in = blobs.openRead(hash)) {
+                copyAtMost(in, OutputStream.nullOutputStream(), Long.MAX_VALUE, digest);
+            } catch (java.nio.file.NoSuchFileException e) {
+                return false;
+            }
+            if (HexFormat.of().formatHex(digest.digest()).equals(hash)) {
+                return false;
+            }
+            return blobs.quarantine(hash);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Copies until {@code limit} bytes or end of stream, whichever is first, feeding
+     * {@code digest} with every byte copied when it is not null.
+     */
+    private static long copyAtMost(InputStream in, OutputStream out, long limit, MessageDigest digest)
+            throws IOException {
         byte[] buffer = new byte[64 * 1024];
         long copied = 0;
         while (copied < limit) {
@@ -218,6 +255,9 @@ public class ObjectStorageService {
                 break;
             }
             out.write(buffer, 0, n);
+            if (digest != null) {
+                digest.update(buffer, 0, n);
+            }
             copied += n;
         }
         return copied;
@@ -269,17 +309,43 @@ public class ObjectStorageService {
                     }
                 }
                 long skip = Math.max(0, offset - chunkStart);
+                // Only a chunk read from its first byte can be verified as it streams; one the
+                // range enters partway is sent unverified rather than read in full (see
+                // writeRange's contract).
+                MessageDigest digest = skip == 0 ? newSha256() : null;
                 try (InputStream chunk = blobs.openRead(hash)) {
                     chunk.skipNBytes(skip);   // a seek for file-backed streams
-                    long copied = copyAtMost(chunk, out, remaining);
+                    long copied = copyAtMost(chunk, out, remaining, digest);
                     remaining -= copied;
                     chunkStart += skip + copied;
+                    // Read to its end: either the copy stopped short of the limit, or the range
+                    // ended exactly where the chunk does.
+                    if (digest != null && chunk.read() < 0) {
+                        verify(hash, digest);
+                    }
                 }
             }
             if (remaining != 0) {
                 throw new java.io.EOFException(metadataSnapshot.key() + " ended " + remaining
                         + " bytes short of its recorded size; a blob is shorter than it should be");
             }
+        }
+
+        private void verify(String hash, MessageDigest digest) throws CorruptChunkException {
+            String actual = HexFormat.of().formatHex(digest.digest());
+            if (actual.equals(hash)) {
+                return;
+            }
+            log.error("Chunk {} of {} is corrupt on disk: its bytes hash to {}", hash, metadataSnapshot.key(), actual);
+            try {
+                if (quarantineIfCorrupt(hash)) {
+                    log.error("Moved corrupt blob {} to quarantine; objects referencing it are unreadable "
+                            + "until its content is uploaded again", hash);
+                }
+            } catch (IOException | RuntimeException e) {
+                log.error("Failed to quarantine corrupt blob {}", hash, e);
+            }
+            throw new CorruptChunkException(metadataSnapshot.key(), hash, actual);
         }
 
         @Override

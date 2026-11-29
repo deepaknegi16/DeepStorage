@@ -31,6 +31,12 @@ public interface ObjectReadHandle extends AutoCloseable {
      * and the first chunk read is entered by seeking. So a range costs I/O proportional to its
      * own length, plus one {@code stat} per chunk skipped.
      *
+     * <p><strong>Verification.</strong> Every chunk read from its first byte to its last is hashed
+     * as it streams and checked against its hash; a mismatch throws
+     * {@link CorruptChunkException} after that chunk's bytes have been written, and quarantines
+     * the blob. A chunk the range covers only in part &mdash; at most the first and last &mdash; is
+     * sent unverified, since checking it would mean reading the whole chunk for a few bytes.
+     *
      * @throws IllegalArgumentException unless {@code 0 <= offset}, {@code 0 <= length} and
      *                                  {@code offset + length <= metadata().size()}
      */

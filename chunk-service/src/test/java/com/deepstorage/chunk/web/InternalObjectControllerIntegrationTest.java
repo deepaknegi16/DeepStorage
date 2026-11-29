@@ -28,6 +28,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -429,5 +430,35 @@ class InternalObjectControllerIntegrationTest {
         assertEquals("bytes", head.headers().firstValue("Accept-Ranges").orElseThrow());
 
         assertEquals(204, delete(key).statusCode());
+    }
+
+    /**
+     * Over the real wire, a corrupt chunk must surface as a failed download. Content-Length is
+     * already sent, so the server aborts the body and the client sees it end early.
+     */
+    @Test
+    @DisplayName("a corrupt chunk aborts the download instead of completing it")
+    void corruptChunkAbortsTheDownload() throws Exception {
+        byte[] content = new byte[2 * CHUNK];
+        new Random(13).nextBytes(content);
+        String key = "corrupt/report.bin";
+        String body = putFixedLength(key, content, null).body();
+        java.util.regex.Matcher first = java.util.regex.Pattern.compile("\"chunkHashes\":\\[\"([0-9a-f]{64})\"").matcher(body);
+        assertTrue(first.find(), body);
+        String hash = first.group(1);
+        Path blob = storageRoot.resolve("blobs").resolve(hash.substring(0, 2)).resolve(hash.substring(2, 4)).resolve(hash);
+        byte[] bytes = Files.readAllBytes(blob);
+        bytes[10] ^= 0x01;
+        Files.write(blob, bytes);
+
+        assertThrows(IOException.class, () -> get(key),
+                "the client must see an incomplete body, not a 200 with corrupt bytes");
+
+        putFixedLength("corrupt/copy.bin", content, null);   // repairs the quarantined chunk
+        HttpResponse<byte[]> repaired = get(key);
+        assertEquals(200, repaired.statusCode());
+        assertTrue(java.util.Arrays.equals(content, repaired.body()));
+        assertEquals(204, delete(key).statusCode());
+        assertEquals(204, delete("corrupt/copy.bin").statusCode());
     }
 }

@@ -141,6 +141,25 @@ class FileSystemBlobStoreTest {
     }
 
     @Test
+    @DisplayName("quarantine moves a blob out of the store, outside the tree the sweep scans")
+    void quarantineMovesTheBlob() throws IOException {
+        store.put(HASH_A, new byte[] {1, 2, 3}, 0, 3);
+
+        assertTrue(store.quarantine(HASH_A));
+
+        assertFalse(store.exists(HASH_A));
+        try (Stream<Path> moved = Files.list(store.quarantineDir())) {
+            Path file = moved.findFirst().orElseThrow();
+            assertTrue(file.getFileName().toString().startsWith(HASH_A + "."));
+            assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(file), "the bytes are kept as evidence");
+        }
+        try (Stream<String> hashes = store.hashes()) {
+            assertEquals(0, hashes.count());
+        }
+        assertFalse(store.quarantine(HASH_A), "quarantining a missing blob reports false");
+    }
+
+    @Test
     @DisplayName("hashes lists every stored blob")
     void listsStoredHashes() throws IOException {
         store.put(HASH_A, new byte[] {1}, 0, 1);
