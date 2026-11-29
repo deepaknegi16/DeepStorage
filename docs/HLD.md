@@ -314,9 +314,12 @@ application. Both, for different properties.
   upload buffers are `threads.max × chunk-size` — 128 MiB at the configured 32 threads. RocksDB's
   off-heap use does not change the picture: metadata for a 2 GiB object is 228 KB.
 
-Measured: 2 GiB uploaded and downloaded byte-identically with both JVMs capped at `-Xmx256m` and
-`-XX:+ExitOnOutOfMemoryError`; 12.2 s up, 4.2 s down, resident set 23 MiB per process, zero OOM
-events. That measurement is the actual proof that nothing in the path buffers.
+Measured with `scripts/memory.sh`: 2 GiB and then 1 GiB uploaded and downloaded byte-identically
+with both JVMs capped at `-Xmx256m`, zero OOM events, and a **live heap of 13–15 MiB per process
+afterwards**. A live heap that does not grow with object size is the actual proof that nothing in
+the path buffers. Total memory is fixed JVM overhead, about 170–200 MiB committed per process,
+idle or not. (An earlier "23 MiB resident" figure was macOS RSS excluding compressed pages, not a
+real footprint.)
 
 **Durability has a measured price, now paid once per object for metadata.** Pins are in memory
 (§6.2), so ingest's metadata cost is the commit's single fsync: measured against the store, a
@@ -372,9 +375,9 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 | Integration (15) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json, the sweep endpoint, every kind of range answer, a corrupt chunk aborting the download, the scrub endpoint |
 | End-to-end (63 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling, ranges across a chunk boundary, a flipped byte failing the download through both hops and repaired by re-upload; a scrub finding a corrupt and a missing blob nobody had read |
 | Durability (21 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive; **`kill -9` mid-upload, restart, and the sweep reclaims exactly the stranded blobs**; a second instance refuses the same root |
-| Load/memory | 2 GiB round trip under a 256 MiB heap |
+| Memory (5 checks) | `scripts/memory.sh`: 2 GiB and 1 GiB round trips under 256 MiB heaps, byte-identical, no OOM, live heap under 64 MiB per process afterwards (measured 13–15 MiB) |
 
-**298 automated tests plus 84 script checks, all passing.** See [LLD](LLD.md) §11 for the
+**298 automated tests plus 89 script checks, all passing.** See [LLD](LLD.md) §11 for the
 test-by-test breakdown.
 
 The contract suite is the strongest evidence that adding persistence changed nothing observable:

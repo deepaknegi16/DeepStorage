@@ -10,7 +10,21 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Integrity scrub — `pending` · 2026-11-29
+### Memory re-baselined; `scripts/memory.sh` — `pending` · 2026-11-29
+
+- Found why "23 MiB resident per process" stopped reproducing: it was never the real footprint.
+  macOS `ps` RSS excludes compressed pages, so under memory pressure it under-reads. The same
+  build commits ~170 MiB *at idle* (Native Memory Tracking); one run today read 91 MiB RSS against
+  186 MiB committed. No code change caused it, and none fixes it.
+- The streaming property is intact and now asserted: after 3 GiB through 256 MiB heaps, each
+  process retains a **13–15 MiB live heap** (heap in use after a full GC), the same as at idle.
+- New `scripts/memory.sh` (5 checks) measures live heap, heap in use, JVM committed, footprint
+  and RSS, and fails if live heap exceeds 64 MiB. README, HLD and LLD now quote it instead of RSS,
+  with sizing guidance: ~200 MiB per process plus `threads.max × chunk-size` of upload buffers.
+- Serial GC measured as an alternative: commits ~350 MiB for the same throughput, so G1 stays.
+- Verified: `memory.sh` 5/5 on two runs; no Java code changed, so the 298 automated tests stand.
+
+### Integrity scrub — `64b89aa` · 2026-11-29
 
 - `IntegrityScrubber` re-hashes every distinct committed blob, quarantines corrupt ones (so the
   next upload of their content repairs them), reports missing ones (dangling references), and
@@ -157,17 +171,13 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Re-baseline resident memory.** The README's "23 MiB per process" no longer reproduces: on
-   2026-11-29 *both* this build and the previous one sat at 200–300 MiB RSS (within the 256 MiB
-   heap cap, no OOM) on the same workload that measured 32 MiB on 2026-10-24. The environment
-   changed, not the code; find out what before quoting a number again.
-2. **Content-defined chunking** (roadmap item 5). A rolling-hash `Chunker`, so an insertion
+1. **Content-defined chunking** (roadmap item 5). A rolling-hash `Chunker`, so an insertion
    re-chunks locally instead of shifting every later boundary. Range reads already locate offsets
    by blob length, so they need no change; the codec needs none either, since an object records
    its own chunk list.
-3. **Multipart upload** (item 6), for very large objects over unreliable links.
-4. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
+2. **Multipart upload** (item 6), for very large objects over unreliable links.
+3. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
    replication.
-5. **Replication** (item 8). Turns the scrub's "missing, report only" and the read path's
+4. **Replication** (item 8). Turns the scrub's "missing, report only" and the read path's
    "corrupt, quarantine until re-upload" into automatic repair from a good copy.
-6. **S3-compatible surface** (item 9).
+5. **S3-compatible surface** (item 9).

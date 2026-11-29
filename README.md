@@ -91,6 +91,7 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 ./mvnw verify                      # 185 unit, slice, and integration tests
 scripts/e2e.sh                     # 63 checks against two running services
 scripts/durability.sh              # 21 checks: metadata survives a restart; a kill -9 mid-upload is swept clean
+scripts/memory.sh                  # 5 checks: 3 GiB through 256 MiB heaps leaves < 64 MiB live heap
 ```
 
 `scripts/durability.sh` restarts chunk-service mid-run, so unlike the others it manages that
@@ -103,26 +104,29 @@ overwrite, listing, error shapes, container URI handling, and blob reclamation. 
 files on disk, so pass the storage root if it is not `/tmp/ds-e2e`:
 `scripts/e2e.sh http://localhost:8080 /tmp/ds`.
 
-**The streaming proof.** Run both services with a heap far smaller than the object and push
-2 GiB through them. Anything that buffers the body — a stray `RestClient` interceptor, an
+**The streaming proof.** `scripts/memory.sh` starts both services with `-Xmx256m`, pushes a
+2 GiB and a 1 GiB object through them, and checks each process retains less than 64 MiB of heap
+afterwards. Anything that buffers the body — a stray `RestClient` interceptor, an
 `InputStreamResource` mistake, a `byte[]` that accumulates — fails here and nowhere else.
 
-```bash
-java -Xmx256m -XX:+ExitOnOutOfMemoryError -jar chunk-service/target/chunk-service-*.jar \
-     --deepstorage.storage.root=/tmp/ds-mem &
-java -Xmx256m -XX:+ExitOnOutOfMemoryError -jar data-service/target/data-service-*.jar &
+| Measure (after 3 GiB through both, `-Xmx256m`) | chunk-service | data-service |
+|---|---|---|
+| **Live heap** — heap in use after a full GC | **13 MiB** | **15 MiB** |
+| Heap in use, garbage included | 24–33 MiB | 18–62 MiB |
+| JVM committed (NMT: heap, GC, metaspace, code…) | 172–186 MiB | 173–198 MiB |
+| macOS `phys_footprint` | 165–178 MiB | 167–168 MiB |
 
-dd if=/dev/zero of=/tmp/big.bin bs=1m count=2048
-curl -X PUT -T /tmp/big.bin -H 'Content-Type: application/octet-stream' \
-     http://localhost:8080/objects/big.bin
-curl -o /tmp/big.out http://localhost:8080/objects/big.bin
-cmp /tmp/big.bin /tmp/big.out
-```
+The **live heap** is the streaming property: it does not grow with object size. Total memory is
+dominated by fixed JVM and Spring overhead: chunk-service commits about 170 MiB *before any
+traffic*, of which G1's own structures are about 50 MiB, metaspace 30 MiB and compiled code
+18 MiB. Budget roughly 200 MiB per process plus `threads.max × chunk-size` of upload buffers.
+Serial GC was tried and commits more (about 350 MiB) for the same throughput.
 
-Last measured: 2 GiB up in 12.2 s and back in 4.2 s, byte-identical, **23 MiB resident per
-process** against 256 MiB heaps, zero OOM events. RocksDB's off-heap footprint does not change
-that materially — the metadata for a 2 GiB object is 228 KB. The all-zeros fixture also collapses
-to a single blob with 512 references, which survives a restart and is reclaimed on delete.
+**Do not quote `ps` RSS on macOS.** It excludes pages the kernel has compressed, so under memory
+pressure it reads far below real use. The "23 MiB resident" this README used to report was that
+artifact: the same build measures about 170 MiB committed at idle, and one run here read 91 MiB
+RSS against 186 MiB committed. `phys_footprint` counts compressed pages; NMT counts what the JVM
+committed.
 
 ### Metadata durability, and what it costs
 

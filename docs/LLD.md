@@ -38,7 +38,8 @@ DeepStorage/
 │       └── web/                  ObjectController, ApiExceptionHandler
 └── scripts/
     ├── e2e.sh                    63 checks against two running services
-    └── durability.sh             21 checks; restarts and kills chunk-service itself
+    ├── durability.sh             21 checks; restarts and kills chunk-service itself
+    └── memory.sh                 5 checks; live heap after 3 GiB through 256 MiB heaps
 ```
 
 `common` declares no `spring-boot-maven-plugin`; the parent holds it only in
@@ -813,6 +814,7 @@ clearer and free of the converter's length quirk.
 | `ChunkServiceClientTest` | 3 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range` |
 | **Total automated** | **298** | |
 | `scripts/e2e.sh` | 63 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload, a scrub finding unread damage |
+| `scripts/memory.sh` | 5 checks | Both services under `-Xmx256m`: 3 GiB of round trips byte-identical, no OOM, live heap under 64 MiB |
 | `scripts/durability.sh` | 21 checks | Restarts chunk-service; asserts recovery; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
 
 Three deliberate choices about *how* these test:
@@ -833,21 +835,38 @@ Three deliberate choices about *how* these test:
 
 ### The streaming proof
 
-```bash
-java -Xmx256m -XX:+ExitOnOutOfMemoryError -jar chunk-service/target/chunk-service-*.jar \
-     --deepstorage.storage.root=/tmp/ds-mem &
-java -Xmx256m -XX:+ExitOnOutOfMemoryError -jar data-service/target/data-service-*.jar &
-dd if=/dev/zero of=/tmp/big.bin bs=1m count=2048
-curl -X PUT -T /tmp/big.bin -H 'Content-Type: application/octet-stream' \
-     http://localhost:8080/objects/big.bin
-curl -o /tmp/big.out http://localhost:8080/objects/big.bin && cmp /tmp/big.bin /tmp/big.out
-```
+`scripts/memory.sh` (5 checks) starts both services with `-Xmx256m -XX:NativeMemoryTracking=summary`,
+pushes a 2 GiB object of zeros and a 1 GiB random object through them, verifies both round trips
+byte for byte, and asserts each process's **live heap** — heap in use after a forced full GC — is
+under 64 MiB. A stray interceptor, an `InputStreamResource` mistake, or any accumulating
+`byte[]` fails here and nowhere else; no unit test can catch it.
 
-Measured 2026-09-28: **2 GiB up in 12.2 s, down in 4.2 s, byte-identical, RSS 23 MiB per process,
-zero OOM events**, with 228 KB of metadata on disk. A stray interceptor, an `InputStreamResource`
-mistake, or any accumulating `byte[]` fails here and nowhere else — no unit test can catch it.
-RocksDB's off-heap footprint does not move the resident set, because the metadata is tiny relative
-to the data.
+| Measure (after 3 GiB through both, `-Xmx256m`) | chunk-service | data-service |
+|---|---|---|
+| **Live heap** — heap in use after a full GC | **13 MiB** | **15 MiB** |
+| Heap in use, garbage included | 24–33 MiB | 18–62 MiB |
+| JVM committed (NMT: heap, GC, metaspace, code…) | 172–186 MiB | 173–198 MiB |
+| macOS `phys_footprint` | 165–178 MiB | 167–168 MiB |
+
+What the numbers mean, and which to trust:
+
+- **Live heap is the property.** 13–15 MiB after moving objects 8–12× the heap, the same as at
+  idle. It is asserted because it is the one number that would grow if something buffered.
+- **Heap in use** includes garbage not yet collected. data-service's rises to ~60 MiB mid-run and
+  G1 briefly expands its committed heap to ~150 MiB under the allocation rate, then gives it back.
+  That is collector policy, not retention.
+- **JVM committed** (NMT) is the honest total. It is mostly fixed: at idle chunk-service commits
+  ~170 MiB, of which Java heap ~49, G1 structures ~49, metaspace ~30, code ~18, shared archive ~13.
+  Serial GC was measured as an alternative and commits *more* (~350 MiB) for the same throughput,
+  so G1 stays.
+- **`ps` RSS on macOS is not a measure of use.** It excludes compressed pages. The figure this
+  section used to quote — "RSS 23 MiB per process", measured 2026-09-28 — was that artifact.
+  On 2026-11-29 the same workload read 91 MiB RSS against 186 MiB committed in one run and 238 MiB
+  RSS in another, depending only on memory pressure. The script still prints RSS, labelled, so the
+  discrepancy stays visible.
+
+RocksDB's off-heap use does not move these numbers materially, because the metadata is tiny
+relative to the data: 228 KB for a 2 GiB object.
 
 The all-zeros fixture also collapses 512 chunks to a single blob with refcount 512, which survives
 a restart and is reclaimed by `DELETE` — dedup and occurrence counting at a scale the unit tests do
@@ -902,8 +921,10 @@ singular `spring.http.client.*` no longer exists. Not used here — the client i
   a blob with no metadata is merely wasted space.
 - **Capacity:** each object costs one metadata entry plus one refcount entry per distinct chunk.
   Disk is `unique chunks × chunk-size`, so dedup gain rises with duplicate content.
-- **Sizing memory:** `threads.max × chunk-size` for upload buffers, plus metadata. The 2 GiB
-  proof shows steady state is ~23 MiB RSS.
+- **Sizing memory:** budget ~200 MiB per process for the JVM and Spring (measured committed, idle
+  or busy), plus `threads.max × chunk-size` for upload buffers (128 MiB at the defaults). Live
+  heap stays at ~15 MiB whatever the object size. On macOS, size from `phys_footprint` or NMT, not
+  `ps` RSS.
 - **Reclaiming space** happens synchronously on overwrite and delete. A blob leaked by a crash
   between its write and its commit, or by an unlink that failed (logged at ERROR), is reclaimed by
   the next orphan sweep (§8.5) — hourly, or on demand with
