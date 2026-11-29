@@ -87,6 +87,28 @@ public interface MetadataStore {
     ListPage list(String prefix, int limit);
 
     /**
+     * Whether a committed object references {@code hash}; pins do not count. A committed hash's
+     * blob must exist, so this is what an integrity check asks, where {@link #isReferenced} is
+     * what deletion asks.
+     */
+    boolean isCommitted(String hash);
+
+    /**
+     * One page of the distinct committed chunk hashes, in ascending order, strictly after
+     * {@code afterHash} (from the start when null). Pinned-only hashes are not included.
+     *
+     * <p>Paged rather than streamed so that a full scan never holds the store's lock for longer
+     * than one page: each page is a consistent read, the scan as a whole is not.
+     */
+    List<String> committedChunksAfter(String afterHash, int limit);
+
+    /**
+     * One page of objects, with their chunk lists, in key order, strictly after {@code afterKey}
+     * (from the start when null). Paged for the same reason as {@link #committedChunksAfter}.
+     */
+    List<ObjectMetadata> objectsAfter(String afterKey, int limit);
+
+    /**
      * Whether anything references {@code hash} right now: a committed object or an in-flight pin.
      *
      * <p>The orphan lists the mutators return are stale as soon as they return, because another

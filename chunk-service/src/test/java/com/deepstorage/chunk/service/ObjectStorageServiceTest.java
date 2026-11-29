@@ -482,6 +482,24 @@ class ObjectStorageServiceTest {
         assertTrue(blobs.exists(stored.chunkHashes().get(1)), "nothing was detected, so nothing moved");
     }
 
+    /**
+     * The scrub's missing-blob verdict. Only "committed and absent" is a fault: a blob that is
+     * absent because its object was deleted mid-scan is exactly what should happen.
+     */
+    @Test
+    @DisplayName("a dangling reference is a committed hash with no blob, and nothing else")
+    void danglingReference() throws Exception {
+        ObjectMetadata stored = put("report.bin", random(CHUNK));
+        String hash = stored.chunkHashes().getFirst();
+        assertFalse(service.isDanglingReference(hash), "committed and present");
+
+        Files.delete(blobs.pathFor(hash));
+        assertTrue(service.isDanglingReference(hash), "committed and absent");
+
+        service.delete("report.bin");
+        assertFalse(service.isDanglingReference(hash), "absent because nothing commits it any more");
+    }
+
     @Test
     @DisplayName("quarantine re-checks the file and leaves an intact blob alone")
     void quarantineLeavesIntactBlob() throws Exception {
@@ -668,6 +686,13 @@ class ObjectStorageServiceTest {
         @Override public Optional<ObjectMetadata> getAndRetain(String key) { return delegate.getAndRetain(key); }
         @Override public ListPage list(String prefix, int limit) { return delegate.list(prefix, limit); }
         @Override public boolean isReferenced(String hash) { return delegate.isReferenced(hash); }
+        @Override public boolean isCommitted(String hash) { return delegate.isCommitted(hash); }
+        @Override public List<String> committedChunksAfter(String after, int limit) {
+            return delegate.committedChunksAfter(after, limit);
+        }
+        @Override public List<ObjectMetadata> objectsAfter(String after, int limit) {
+            return delegate.objectsAfter(after, limit);
+        }
         @Override public void retain(String hash) { delegate.retain(hash); }
         @Override public List<String> release(List<String> hashes) { return delegate.release(hashes); }
         @Override public List<String> commit(ObjectMetadata metadata) { return delegate.commit(metadata); }

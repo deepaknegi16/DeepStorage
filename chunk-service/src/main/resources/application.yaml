@@ -42,6 +42,14 @@ deepstorage:
     interval: 1h
     # A staging file younger than this may belong to a write in progress.
     staging-grace: 15m
+  scrub:
+    # Re-reads every committed blob: reports missing ones (dangling references) and quarantines
+    # corrupt ones, naming the affected objects. Also on demand: POST /internal/maintenance/scrub
+    enabled: true
+    initial-delay: 1h
+    interval: 24h
+    # Ceiling on the scrub's read rate, so it does not starve foreground I/O. 0 = unlimited.
+    max-read-rate: 64MB
 
 logging:
   level:

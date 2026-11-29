@@ -412,6 +412,70 @@ abstract class MetadataStoreContractTest {
     }
 
     @Nested
+    @DisplayName("scanning")
+    class Scanning {
+
+        @Test
+        @DisplayName("isCommitted counts committed references only, never pins")
+        void isCommittedIgnoresPins() {
+            store.retain(h("A"));
+            assertFalse(store.isCommitted(h("A")), "a pin alone is not a promise that the blob exists");
+
+            store.commit(metadata("report.bin", h("A")));
+            assertTrue(store.isCommitted(h("A")));
+
+            store.delete("report.bin");
+            assertFalse(store.isCommitted(h("A")));
+        }
+
+        @Test
+        @DisplayName("committed chunks are listed distinct, sorted, and without pinned-only hashes")
+        void committedChunksAreDistinctAndSorted() {
+            ingest("one.bin", h("A"), h("B"), h("A"));
+            ingest("two.bin", h("B"), h("C"));
+            store.retain(h("D"));   // an upload in flight
+
+            List<String> expected = new ArrayList<>(List.of(h("A"), h("B"), h("C")));
+            java.util.Collections.sort(expected);
+            assertEquals(expected, store.committedChunksAfter(null, 100));
+        }
+
+        @Test
+        @DisplayName("paging through committed chunks visits each exactly once")
+        void committedChunksPageCleanly() {
+            List<String> all = new ArrayList<>();
+            for (int i = 0; i < 7; i++) {
+                all.add(h("chunk-" + i));
+                ingest("obj-" + i, h("chunk-" + i));
+            }
+            java.util.Collections.sort(all);
+
+            List<String> seen = new ArrayList<>();
+            String after = null;
+            for (List<String> page; !(page = store.committedChunksAfter(after, 3)).isEmpty(); after = page.getLast()) {
+                assertTrue(page.size() <= 3);
+                seen.addAll(page);
+            }
+            assertEquals(all, seen);
+        }
+
+        @Test
+        @DisplayName("paging through objects visits each once, in key order, with its chunk list")
+        void objectsPageCleanly() {
+            ingest("b.bin", h("B"));
+            ingest("a.bin", h("A"), h("A"));
+            ingest("c.bin");
+
+            List<ObjectMetadata> first = store.objectsAfter(null, 2);
+            assertEquals(List.of("a.bin", "b.bin"), first.stream().map(ObjectMetadata::key).toList());
+            assertEquals(List.of(h("A"), h("A")), first.getFirst().chunkHashes());
+            assertEquals(List.of("c.bin"), store.objectsAfter("b.bin", 2).stream().map(ObjectMetadata::key).toList());
+            assertEquals(List.of(), store.objectsAfter("c.bin", 2));
+            assertEquals(List.of(), store.objectsAfter(null, 0));
+        }
+    }
+
+    @Nested
     @DisplayName("delete")
     class Delete {
 

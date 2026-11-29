@@ -461,4 +461,22 @@ class InternalObjectControllerIntegrationTest {
         assertEquals(204, delete(key).statusCode());
         assertEquals(204, delete("corrupt/copy.bin").statusCode());
     }
+
+    @Test
+    @DisplayName("POST /internal/maintenance/scrub verifies the store and reports it healthy")
+    void scrubEndpointReportsHealthyStore() throws Exception {
+        byte[] content = new byte[CHUNK + 1];
+        new Random(17).nextBytes(content);
+        assertEquals(201, putFixedLength("scrub/a.bin", content, null).statusCode());
+
+        HttpResponse<String> response = http.send(HttpRequest.newBuilder(
+                        URI.create("http://localhost:" + port + "/internal/maintenance/scrub"))
+                .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("\"status\":\"COMPLETED\""), response.body());
+        assertTrue(response.body().contains("\"missingCount\":0"), response.body());
+        assertTrue(response.body().contains("\"corruptCount\":0"), response.body());
+        assertEquals(204, delete("scrub/a.bin").statusCode());
+    }
 }

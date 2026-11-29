@@ -80,6 +80,8 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 | `deepstorage.sweep.enabled` | `true` | chunk-service: periodic orphan sweep (never runs with the in-memory engine) |
 | `deepstorage.sweep.interval` / `initial-delay` | `1h` / `5m` | chunk-service: delay between sweeps, and before the first |
 | `deepstorage.sweep.staging-grace` | `15m` | chunk-service: staging files younger than this may belong to a write in progress |
+| `deepstorage.scrub.enabled` / `interval` / `initial-delay` | `true` / `24h` / `1h` | chunk-service: integrity scrub of every committed blob |
+| `deepstorage.scrub.max-read-rate` | `64MB` | chunk-service: ceiling on the scrub's reads per second; `0` for none |
 | `deepstorage.chunk-service.base-url` | `http://localhost:8081` | data-service |
 | `server.tomcat.threads.max` | `32` (chunk-service) | One chunk-size buffer per in-flight upload thread, so worst-case upload buffers are `threads.max × chunk-size` |
 
@@ -87,7 +89,7 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 
 ```bash
 ./mvnw verify                      # 185 unit, slice, and integration tests
-scripts/e2e.sh                     # 55 checks against two running services
+scripts/e2e.sh                     # 63 checks against two running services
 scripts/durability.sh              # 21 checks: metadata survives a restart; a kill -9 mid-upload is swept clean
 ```
 
@@ -197,6 +199,10 @@ chunk 7 after `Content-Length` had already been sent.
   `Content-Length`) and moves the blob to `<root>/quarantine/`, so the next upload of that content
   repairs it. Until then, objects using that chunk fail to read. The first and last chunk of a
   range, when the range covers them only partly, are sent unverified.
+- **A daily integrity scrub finds damage before anyone reads it.** It re-hashes every committed
+  blob (throttled to 64 MiB/s by default), quarantines corrupt ones, reports missing ones, and names
+  the objects to re-upload. Run it now with `curl -X POST localhost:8081/internal/maintenance/scrub`.
+  A missing blob can only be reported, not restored: there is no second copy to restore it from.
 - No authentication, no multipart upload, no replication. Only single byte ranges are served as
   `206`; a multi-range request gets the whole object.
 - Fixed-size chunking means inserting bytes near the start of an object re-chunks the rest.

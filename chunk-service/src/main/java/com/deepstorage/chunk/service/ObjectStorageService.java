@@ -209,6 +209,24 @@ public class ObjectStorageService {
     }
 
     /**
+     * Whether {@code hash} is a dangling reference: committed, yet its blob is absent.
+     *
+     * <p>Checked under the hash's stripe, which every unlink and write also takes. Unlocked, a
+     * blob could look missing because an unlink of a no-longer-committed hash, or the delete half
+     * of a sweep that a new upload is about to undo, was in progress. Under the stripe neither can
+     * be, so "committed and absent" is a real fault: the metadata promises a blob the disk lacks.
+     */
+    public boolean isDanglingReference(String hash) {
+        ReentrantLock lock = chunkLocks.lockFor(hash);
+        lock.lock();
+        try {
+            return metadata.isCommitted(hash) && !blobs.exists(hash);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
      * Moves {@code hash}'s blob to quarantine if, re-read in full under its stripe, its content
      * does not match its hash.
      *

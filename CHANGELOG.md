@@ -10,7 +10,24 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Verify chunks on read, quarantine corrupt ones — `pending` · 2026-11-29
+### Integrity scrub — `pending` · 2026-11-29
+
+- `IntegrityScrubber` re-hashes every distinct committed blob, quarantines corrupt ones (so the
+  next upload of their content repairs them), reports missing ones (dangling references), and
+  names the affected objects to re-upload. It finds damage before anyone reads the object.
+- Pages through committed chunk hashes, so the metadata lock is held per page, never per scan;
+  every verdict is re-made under the hash's stripe, so a delete or repair mid-scan is not
+  misreported.
+- Throttled to 64 MiB/s by default (`deepstorage.scrub.max-read-rate`, `0` for none). Measured:
+  1 GiB in 16.0 s at the default, 0.8 s unthrottled.
+- Daily after a 1 h initial delay, and on demand via `POST /internal/maintenance/scrub`.
+- New `MetadataStore` methods `isCommitted`, `committedChunksAfter` and `objectsAfter`, covered
+  by the contract suite against both stores.
+- Verified: 298 automated tests (+17); `e2e.sh` 63/63 (+8: corrupts one blob and deletes
+  another without reading anything, and the scrub names both and all three affected objects);
+  `durability.sh` 21/21.
+
+### Verify chunks on read, quarantine corrupt ones — `8046c6c` · 2026-11-29
 
 - Every chunk a download reads in full is hashed as it streams and checked against its hash.
   A mismatch aborts the response: `Content-Length` is already sent, so the client sees a short
@@ -140,15 +157,17 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Integrity scrub.** Combines the dangling-reference check with verification at rest: walk
-   committed chunk lists, report blobs that are missing (the parent-directory fsync gap can cause
-   this), and hash the blobs that exist, quarantining corrupt ones. Today corruption is found only
-   when someone reads the object; a scrub finds it before then. Report, not repair: there is
-   nothing to repair from until replication exists. Reuses the sweep's scheduling and endpoint
-   pattern, and needs a metadata iteration API the store does not have yet.
-2. **Re-baseline resident memory.** The README's "23 MiB per process" no longer reproduces: on
+1. **Re-baseline resident memory.** The README's "23 MiB per process" no longer reproduces: on
    2026-11-29 *both* this build and the previous one sat at 200–300 MiB RSS (within the 256 MiB
    heap cap, no OOM) on the same workload that measured 32 MiB on 2026-10-24. The environment
    changed, not the code; find out what before quoting a number again.
-3. Then the rest of the roadmap in [docs/HLD.md](docs/HLD.md) §8: content-defined chunking,
-   multipart upload, a shared metadata tier, replication, an S3-compatible surface.
+2. **Content-defined chunking** (roadmap item 5). A rolling-hash `Chunker`, so an insertion
+   re-chunks locally instead of shifting every later boundary. Range reads already locate offsets
+   by blob length, so they need no change; the codec needs none either, since an object records
+   its own chunk list.
+3. **Multipart upload** (item 6), for very large objects over unreliable links.
+4. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
+   replication.
+5. **Replication** (item 8). Turns the scrub's "missing, report only" and the read path's
+   "corrupt, quarantine until re-upload" into automatic repair from a good copy.
+6. **S3-compatible surface** (item 9).

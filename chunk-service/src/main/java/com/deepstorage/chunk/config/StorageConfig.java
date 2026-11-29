@@ -7,6 +7,7 @@ import com.deepstorage.chunk.chunk.FixedSizeChunker;
 import com.deepstorage.chunk.metadata.InMemoryMetadataStore;
 import com.deepstorage.chunk.metadata.MetadataStore;
 import com.deepstorage.chunk.metadata.RocksDbMetadataStore;
+import com.deepstorage.chunk.service.IntegrityScrubber;
 import com.deepstorage.chunk.service.ObjectStorageService;
 import com.deepstorage.chunk.service.OrphanSweeper;
 import org.slf4j.Logger;
@@ -68,6 +69,14 @@ public class StorageConfig {
             enabled = false;
         }
         return new OrphanSweeper(storage, blobs, metadataStore, clock, enabled, sweep.stagingGrace());
+    }
+
+    /** The integrity scrub. Safe with either engine: it only checks what metadata commits to. */
+    @Bean
+    IntegrityScrubber integrityScrubber(ObjectStorageService storage, BlobStore blobs, MetadataStore metadataStore,
+                                        Clock clock, ScrubProperties scrub) {
+        return new IntegrityScrubber(storage, blobs, metadataStore, clock, scrub.enabled(),
+                scrub.maxReadRate().toBytes());
     }
 
     @Bean

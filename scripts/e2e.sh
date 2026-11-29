@@ -2,7 +2,7 @@
 #
 # End-to-end verification of the two-service loop against running services.
 #
-#   scripts/e2e.sh [data-service-url] [storage-root]
+#   scripts/e2e.sh [data-service-url] [storage-root] [chunk-service-url]
 #
 # Starts nothing: bring both services up first (see README). Exits non-zero on the first
 # failed check, so it is usable as a gate.
@@ -10,6 +10,7 @@ set -uo pipefail
 
 EDGE="${1:-http://localhost:8080}"
 ROOT="${2:-/tmp/ds-e2e}"
+CHUNK="${3:-http://localhost:8081}"   # chunk-service itself, for the maintenance endpoints
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
 
@@ -140,8 +141,27 @@ if [ "$have_root" = 1 ]; then
   # docs/report.bin holds in2.bin by now (the overwrite above); it shares the corrupted chunk.
   check "the original object reads intact again" "$(digest "$W/fixed.bin")" "$(digest "$W/in2.bin")"
   check "DELETE repair/again.bin"                "$(code -X DELETE "$EDGE/objects/repair/again.bin")" 204
+
+  section "the integrity scrub finds damage nobody has read yet"
+  scrub() { curl -sS -X POST "$CHUNK/internal/maintenance/scrub"; }
+  field() { python3 -c "import sys,json;r=json.load(sys.stdin);print(r['$1'])"; }
+  check "a healthy store scrubs clean"          "$(scrub | field missingCount)/$(scrub | field corruptCount)" 0/0
+  # Corrupt chunk 0 and lose chunk 2 of in.bin, without reading any object. Chunk 0 is shared
+  # with in2.bin, which docs/report.bin now holds, so all three objects are affected.
+  h0=$(dd if="$W/in.bin" bs=4194304 count=1 status=none | shasum -a 256 | awk '{print $1}')
+  h2=$(dd if="$W/in.bin" bs=4194304 skip=2 status=none | shasum -a 256 | awk '{print $1}')
+  printf '\x00' | dd of="$ROOT/blobs/${h0:0:2}/${h0:2:2}/$h0" bs=1 seek=777 conv=notrunc status=none
+  rm "$ROOT/blobs/${h2:0:2}/${h2:2:2}/$h2"
+  scrub > "$W/scrub.json"
+  check "it reports the corrupt chunk"          "$(field corrupt < "$W/scrub.json")" "['$h0']"
+  check "and the missing one"                   "$(field missing < "$W/scrub.json")" "['$h2']"
+  check "and the objects that need re-uploading" "$(field affectedObjects < "$W/scrub.json")" "['copies/again.bin', 'docs/report-chunked.bin', 'docs/report.bin']"
+  check "the corrupt blob is quarantined"       "$(ls "$ROOT/quarantine" | grep -c "^$h0\.")" 1
+  check "re-uploading the content is 201"       "$(upload repair/again.bin "$W/in.bin")" 201
+  check "after which the store scrubs clean"    "$(scrub | field missingCount)/$(scrub | field corruptCount)" 0/0
+  check "DELETE repair/again.bin"               "$(code -X DELETE "$EDGE/objects/repair/again.bin")" 204
 else
-  printf '  skip corruption checks (no storage root)\n'
+  printf '  skip corruption and scrub checks (no storage root)\n'
 fi
 
 section "delete reclaims every blob"

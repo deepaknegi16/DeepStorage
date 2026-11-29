@@ -1,6 +1,8 @@
 package com.deepstorage.chunk.web;
 
+import com.deepstorage.chunk.service.IntegrityScrubber;
 import com.deepstorage.chunk.service.OrphanSweeper;
+import com.deepstorage.chunk.service.ScrubReport;
 import com.deepstorage.chunk.service.SweepReport;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -15,9 +17,21 @@ import org.springframework.web.bind.annotation.RestController;
 class MaintenanceController {
 
     private final OrphanSweeper sweeper;
+    private final IntegrityScrubber scrubber;
 
-    MaintenanceController(OrphanSweeper sweeper) {
+    MaintenanceController(OrphanSweeper sweeper, IntegrityScrubber scrubber) {
         this.sweeper = sweeper;
+        this.scrubber = scrubber;
+    }
+
+    /**
+     * Runs an integrity scrub now and reports what it found. Always {@code 200}, problems
+     * included: the report is the result. Reads every committed blob, so it can take a while on
+     * a large store; the configured read-rate ceiling applies.
+     */
+    @PostMapping("/scrub")
+    ScrubReport scrub() {
+        return scrubber.scrub();
     }
 
     /**

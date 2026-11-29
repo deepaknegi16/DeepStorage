@@ -213,6 +213,62 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
     }
 
     @Override
+    public boolean isCommitted(String hash) {
+        lock.readLock().lock();
+        try {
+            return readCount(hash) > 0;
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Raw-byte hash keys sort exactly as their lowercase hex does, so seeking to the decoded
+     * {@code afterHash} gives the same order the in-memory store's string keys do.
+     */
+    @Override
+    public List<String> committedChunksAfter(String afterHash, int limit) {
+        java.util.HexFormat hex = java.util.HexFormat.of();
+        return page(chunkRefsCf, afterHash == null ? null : hashKey(afterHash), limit,
+                (key, value) -> hex.formatHex(key));
+    }
+
+    @Override
+    public List<ObjectMetadata> objectsAfter(String afterKey, int limit) {
+        return page(objectsCf, afterKey == null ? null : MetadataCodec.encodeKey(afterKey), limit,
+                (key, value) -> MetadataCodec.decodeObject(value));
+    }
+
+    /** Up to {@code limit} entries strictly after {@code after}, under the read lock. */
+    private <T> List<T> page(ColumnFamilyHandle cf, byte[] after, int limit,
+                             java.util.function.BiFunction<byte[], byte[], T> decode) {
+        List<T> page = new ArrayList<>();
+        if (limit <= 0) {
+            return page;
+        }
+        lock.readLock().lock();
+        try (RocksIterator it = db.newIterator(cf)) {
+            if (after == null) {
+                it.seekToFirst();
+            } else {
+                it.seek(after);
+                if (it.isValid() && Arrays.equals(it.key(), after)) {
+                    it.next();   // strictly after
+                }
+            }
+            for (; it.isValid() && page.size() < limit; it.next()) {
+                page.add(decode.apply(it.key(), it.value()));
+            }
+            it.status();
+            return page;
+        } catch (RocksDBException e) {
+            throw new MetadataStoreException("Paging metadata failed", e);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
     public boolean isReferenced(String hash) {
         lock.readLock().lock();
         try {

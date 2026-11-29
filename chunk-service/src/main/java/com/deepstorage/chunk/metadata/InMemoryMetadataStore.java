@@ -39,7 +39,7 @@ public final class InMemoryMetadataStore implements MetadataStore {
 
     private final NavigableMap<String, ObjectMetadata> objects = new TreeMap<>();
     /** Committed occurrences only. Invariant: every value is >= 1; zeros are removed. */
-    private final Map<String, Integer> chunkRefs = new TreeMap<>();
+    private final NavigableMap<String, Integer> chunkRefs = new TreeMap<>();
     private final PinTable pins = new PinTable();
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
@@ -90,6 +90,38 @@ public final class InMemoryMetadataStore implements MetadataStore {
                 page.add(metadata.toSummary());
             }
             return new ListPage(page, truncated);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public boolean isCommitted(String hash) {
+        lock.readLock().lock();
+        try {
+            return chunkRefs.containsKey(hash);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public List<String> committedChunksAfter(String afterHash, int limit) {
+        lock.readLock().lock();
+        try {
+            NavigableMap<String, Integer> tail = afterHash == null ? chunkRefs : chunkRefs.tailMap(afterHash, false);
+            return tail.keySet().stream().limit(Math.max(0, limit)).toList();
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public List<ObjectMetadata> objectsAfter(String afterKey, int limit) {
+        lock.readLock().lock();
+        try {
+            NavigableMap<String, ObjectMetadata> tail = afterKey == null ? objects : objects.tailMap(afterKey, false);
+            return tail.values().stream().limit(Math.max(0, limit)).toList();
         } finally {
             lock.readLock().unlock();
         }

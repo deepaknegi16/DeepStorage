@@ -37,7 +37,7 @@ DeepStorage/
 │       ├── client/               ChunkServiceClient, UpstreamProblemException
 │       └── web/                  ObjectController, ApiExceptionHandler
 └── scripts/
-    ├── e2e.sh                    55 checks against two running services
+    ├── e2e.sh                    63 checks against two running services
     └── durability.sh             21 checks; restarts and kills chunk-service itself
 ```
 
@@ -490,6 +490,50 @@ holds an unlink after its re-check and asserts the upload's blob write does not 
 released. Both use latches, not sleeps, to force the interleaving, and both fail against the
 previous code — the first with the exact data loss (`NoSuchFileException` reading the new object).
 
+### 8.6 Integrity scrub — `IntegrityScrubber`
+
+The sweep's mirror image. The sweep looks for blobs no metadata wants; the scrub looks for
+metadata no blob satisfies. Reads already verify what they touch (§8.3), but archival data may
+never be read, so damage could otherwise sit undetected until after the last good backup has
+rotated out.
+
+```java
+for (page = committedChunksAfter(null, 1000); !page.isEmpty(); page = committedChunksAfter(last, 1000))
+    for (hash : page)
+        read the blob, hashing it, at no more than max-read-rate
+          NoSuchFile  -> isDanglingReference(hash)  ? MISSING : fine (deleted mid-scan)
+          mismatch    -> quarantineIfCorrupt(hash)  ? CORRUPT : fine (repaired mid-scan)
+if (any MISSING or CORRUPT)
+    page through objectsAfter(...) and collect the keys that reference them
+```
+
+- **Distinct committed hashes, not objects.** A chunk shared by a thousand objects is read
+  once. Pinned-only hashes are not included, since an upload in flight may not have written its
+  blob yet.
+- **Paged, so the lock is held per page, never per scan.** `committedChunksAfter` and
+  `objectsAfter` are new `MetadataStore` methods, covered by the contract suite. RocksDB serves
+  them by seeking an iterator; the in-memory store by `tailMap`.
+- **Every verdict is re-made under the hash's stripe.** `isDanglingReference` is "committed and
+  absent" with unlinks and writes excluded, so a blob unlinked because its object was deleted
+  mid-scan is not reported. `quarantineIfCorrupt` re-reads the file, so a blob repaired mid-scan
+  is not moved.
+- **Report, quarantine, never restore.** Corrupt blobs go to quarantine, where the next upload
+  of their content repairs them. Missing blobs are reported, because there is no second copy to
+  restore from. `ScrubReport` names up to 100 hashes of each kind and 100 affected keys; the
+  counts are exact.
+- **Throttled.** `max-read-rate` (64 MiB/s by default) caps reads so a full re-read does not
+  starve foreground I/O. Measured: a 1 GiB store scrubs in 16.0 s at the default, exactly
+  64 MiB/s, and in 0.8 s unthrottled (warm page cache).
+- **Triggers.** Daily after a 1 h initial delay, and `POST /internal/maintenance/scrub`. One at a
+  time. Safe with the in-memory engine, unlike the sweep, because it only checks what metadata
+  commits to.
+
+**Tests:** `IntegrityScrubberTest` (healthy, missing with affected objects, corrupt then repaired,
+pinned-only not expected, paging across pages, disabled, throttle lower bound),
+`danglingReference`, the endpoint over HTTP, and an `e2e.sh` section that corrupts one blob and
+deletes another without reading anything, then checks the scrub names both and the three
+affected objects, and is clean again after a re-upload.
+
 ### 8.5 Orphan sweep — `OrphanSweeper`
 
 Reclamation is synchronous on delete and overwrite, so normally there is nothing to sweep. The
@@ -755,19 +799,20 @@ clearer and free of the converter's length quirk.
 | `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
 | `FileSystemBlobStoreTest` | 18 | Fan-out path, `size`, quarantine kept outside the swept tree, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
-| `MetadataStoreContractTest` | 39 **× 2 stores** | **Overwrite orphan set**, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
+| `MetadataStoreContractTest` | 43 **× 2 stores** | **Overwrite orphan set**, `isCommitted` ignoring pins, paging committed chunks and objects, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
 | `RocksDbMetadataStoreTest.Persistence` | 10 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock |
 | `MetadataCodecTest` | 25 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records |
 | `RangeRequestTest` | 32 | RFC 9110 single ranges, suffixes, clamping, saturation, unsatisfiable cases, ignored forms, `If-Range` strong comparison |
+| `IntegrityScrubberTest` | 7 | Healthy, missing with affected objects, corrupt then repaired, pinned-only not expected, paging, disabled, throttle |
 | `OrphanSweeperTest` | 8 | Reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
-| `ObjectStorageServiceTest` | 28 | Real chunker + blob store + KV together: round trip, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
+| `ObjectStorageServiceTest` | 29 | Real chunker + blob store + KV together: round trip, dangling-reference verdict, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
 | `ApiExceptionHandlerTest` (both services) | 2 + 3 | A failure after the response is committed is rethrown so the connection aborts |
-| `InternalObjectControllerIntegrationTest` | 14 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range`, a corrupt chunk aborting the download |
+| `InternalObjectControllerIntegrationTest` | 15 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range`, a corrupt chunk aborting the download, the scrub endpoint |
 | `ObjectControllerTest` | 15 | Routing, key capture, HEAD not downloading, route precedence, error forwarding, `Range`/`If-Range` passed through |
 | `ChunkServiceClientTest` | 3 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range` |
-| **Total automated** | **281** | |
-| `scripts/e2e.sh` | 55 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload |
+| **Total automated** | **298** | |
+| `scripts/e2e.sh` | 63 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload, a scrub finding unread damage |
 | `scripts/durability.sh` | 21 checks | Restarts chunk-service; asserts recovery; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
 
 Three deliberate choices about *how* these test:
@@ -824,6 +869,9 @@ not reach.
 | `deepstorage.sweep.enabled` | `true` | Orphan sweep on a schedule; forced off for the in-memory engine (§8.5) |
 | `deepstorage.sweep.initial-delay` / `interval` | `5m` / `1h` | Before the first sweep, and between the end of one and the start of the next |
 | `deepstorage.sweep.staging-grace` | `15m` | Staging files younger than this are left alone |
+| `deepstorage.scrub.enabled` | `true` | Integrity scrub on a schedule (§8.6) |
+| `deepstorage.scrub.initial-delay` / `interval` | `1h` / `24h` | Before the first scrub, and between the end of one and the start of the next |
+| `deepstorage.scrub.max-read-rate` | `64MB` | Per second; `0` removes the ceiling |
 | `deepstorage.storage.chunk-size` | `4MB` | Spring `DataSize`, binary units. Changing it does not rewrite existing objects — each records its own chunk list, so old objects keep reading correctly |
 | `server.tomcat.max-swallow-size` | `-1` | §10 |
 | `server.tomcat.threads.max` | `32` | §10 |
