@@ -26,6 +26,14 @@ have_root=0; [ -d "$ROOT" ] && have_root=1
 blobs() { [ "$have_root" = 1 ] && find "$ROOT/blobs" -type f 2>/dev/null | wc -l | tr -d ' ' || echo -1; }
 checkblobs(){ [ "$have_root" = 1 ] && check "$1" "$(blobs)" "$2" || printf '  skip %s (no storage root)\n' "$1"; }
 
+# The blob counts below assume fixed 4 MiB chunks; content-defined chunking cuts elsewhere.
+if [ "$have_root" = 1 ] && [ -f "$ROOT/layout.properties" ] && \
+   ! grep -q '^chunking=fixed$' "$ROOT/layout.properties"; then
+  echo "e2e.sh needs a store with fixed chunking: start chunk-service on a fresh root with"
+  echo "  --deepstorage.storage.chunking=fixed"
+  exit 2
+fi
+
 code() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
 # Header lookup, case-insensitive and CR-stripped. Deliberately not awk with IGNORECASE:
 # that is a GNU extension, and BSD awk ignores it silently rather than erroring.

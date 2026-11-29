@@ -23,7 +23,7 @@ DeepStorage/
 │       └── InternalHeaders       header name constants for the internal hop
 ├── chunk-service/                Spring Boot app, :8081
 │   └── com.deepstorage.chunk
-│       ├── config/               StorageProperties, MetadataProperties, StorageConfig
+│       ├── config/               StorageProperties, StoreLayout, MetadataProperties, StorageConfig
 │       ├── chunk/                ChunkSink, Chunker, FixedSizeChunker, ContentDefinedChunker
 │       ├── blob/                 BlobStore, FileSystemBlobStore
 │       ├── metadata/             MetadataStore, InMemoryMetadataStore,
@@ -38,7 +38,7 @@ DeepStorage/
 │       └── web/                  ObjectController, ApiExceptionHandler
 └── scripts/
     ├── e2e.sh                    63 checks against two running services
-    ├── durability.sh             21 checks; restarts and kills chunk-service itself
+    ├── durability.sh             26 checks; restarts and kills chunk-service itself
     └── memory.sh                 5 checks; live heap after 3 GiB through 256 MiB heaps
 ```
 
@@ -165,7 +165,7 @@ call producing identical hashes; granularities `{1, 7, 511, 1023, 1025, 4096}`; 
 
 ### 3.1 `ContentDefinedChunker` — FastCDC
 
-Selected with `deepstorage.storage.chunking=content-defined`. Bounds derive from `chunk-size`,
+The default for a new store (§3.2), or `deepstorage.storage.chunking=content-defined`. Bounds derive from `chunk-size`,
 taken as the **maximum**: min = max/8, avg = max/2, so at 4 MiB that is 512 KiB / 2 MiB / 4 MiB.
 That keeps the one per-upload buffer at `chunk-size`, so upload memory is unchanged. `chunk-size`
 must be a power of two, since the average sets the mask width.
@@ -218,6 +218,47 @@ chunks where fixed chunking shares <5%; a deletion; bounds; the mean; independen
 granularity `{1, 7, 511, 4096, 100000}`; reassembly; empty and short streams; zeros; production
 bounds; invalid bounds; buffer reuse. Plus service-level round trip, every-boundary ranges, and an
 edited copy adding ≤3 blobs.
+
+### 3.2 `StoreLayout` — which chunker a store uses
+
+Dedup only happens between uploads chunked the same way. A changed `chunking` or `chunk-size`
+breaks nothing visible — every object's chunk list is stored with it, so old objects read fine —
+but from then on new uploads share no chunks with old content, and the store just grows faster.
+So the layout is recorded once, in `<root>/layout.properties`, and checked on every start:
+
+```properties
+chunking=content-defined
+chunk-size=4194304
+```
+
+`StorageProperties.chunking` and `chunkSize` are nullable, meaning *unset*, and the yaml no
+longer sets them. `StoreLayout.resolve(root, chunking, chunkSize, allowChange, hasData)`:
+
+| Record | Setting | Result |
+|---|---|---|
+| present | unset | the recorded value |
+| present | equal | the recorded value |
+| present | different | `IllegalStateException` naming both layouts, record untouched; with `allow-layout-change=true`, a WARN and the new value is recorded |
+| absent, store empty | unset | `content-defined`, 4 MiB — a new store |
+| absent, store has data | unset | `fixed`, 4 MiB — a store from before layouts, whose only possible default was fixed |
+| absent | set | the setting |
+
+A missing record with data present is told apart from a new store by `hasData`: any object in
+metadata, or any blob in `blobs/` (blobs alone, so an in-memory-engine store is classified too).
+It is only asked when no record exists. The bean is built after both stores are open, and the
+`Chunker` bean is built from it, not from `StorageProperties`.
+
+The record is written like a blob: staged as `layout.properties.tmp`, fsynced, and renamed into
+place, so a crash leaves the old record or the new one. An unreadable record — an unknown
+strategy, a missing key — is refused, never overwritten, since overwriting it is what the record
+exists to prevent. Under RocksDB a second process cannot get this far (the directory lock fails
+first), so two starts never race on the record.
+
+**Tests:** new store defaults and recording; explicit settings on a new store; an unrecorded store
+with data staying fixed, or taking an explicit chunking; adopting a recorded chunk size; refusing a
+different chunking or chunk size with the record unchanged; a deliberate change re-recorded; an
+unreadable record refused and left as found; no staging file left. `durability.sh` checks the same
+across real restarts.
 
 ---
 
@@ -910,15 +951,16 @@ clearer and free of the converter's length quirk.
 | `IntegrityScrubberTest` | 7 | Healthy, missing with affected objects, corrupt then repaired, pinned-only not expected, paging, disabled, throttle |
 | `OrphanSweeperTest` | 8 | Reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
 | `ObjectStorageServiceTest` | 37 | Real chunker + blob store + KV together: round trip, **pipelined writes: commit waits for durability, a failed fsync or an abort unwinds cleanly, repeats staged once, in-flight bounded**, the same under content-defined chunking incl. ranges at every variable boundary and an edited copy adding ≤3 blobs, dangling-reference verdict, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
+| `StoreLayoutTest` | 10 | New-store defaults, an unrecorded store with data staying fixed, adopting a recorded layout, **refusing a different one with the record unchanged**, a deliberate change, an unreadable record refused |
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
 | `ApiExceptionHandlerTest` (both services) | 2 + 3 | A failure after the response is committed is rethrown so the connection aborts |
 | `InternalObjectControllerIntegrationTest` | 15 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range`, a corrupt chunk aborting the download, the scrub endpoint |
 | `ObjectControllerTest` | 15 | Routing, key capture, HEAD not downloading, route precedence, error forwarding, `Range`/`If-Range` passed through |
 | `ChunkServiceClientTest` | 3 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range` |
-| **Total automated** | **324** | |
+| **Total automated** | **334** | |
 | `scripts/e2e.sh` | 63 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload, a scrub finding unread damage |
 | `scripts/memory.sh` | 5 checks | Both services under `-Xmx256m`: 3 GiB of round trips byte-identical, no OOM, live heap under 64 MiB |
-| `scripts/durability.sh` | 21 checks | Restarts chunk-service; asserts recovery; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
+| `scripts/durability.sh` | 26 checks | Restarts chunk-service; asserts recovery, and that an unset `chunking` adopts the recorded layout while a different one is refused; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
 
 Three deliberate choices about *how* these test:
 
@@ -994,8 +1036,9 @@ not reach.
 | `deepstorage.scrub.enabled` | `true` | Integrity scrub on a schedule (§8.6) |
 | `deepstorage.scrub.initial-delay` / `interval` | `1h` / `24h` | Before the first scrub, and between the end of one and the start of the next |
 | `deepstorage.scrub.max-read-rate` | `64MB` | Per second; `0` removes the ceiling |
-| `deepstorage.storage.chunking` | `fixed` | Or `content-defined` (§3.1); `chunk-size` is then the maximum and must be a power of two |
-| `deepstorage.storage.chunk-size` | `4MB` | Spring `DataSize`, binary units. Changing it does not rewrite existing objects — each records its own chunk list, so old objects keep reading correctly |
+| `deepstorage.storage.chunking` | unset: recorded, or `content-defined` for a new store | `content-defined` (§3.1; `chunk-size` is then the maximum and must be a power of two) or `fixed`. A value differing from the record refuses to start (§3.2) |
+| `deepstorage.storage.chunk-size` | unset: recorded, or `4MB` for a new store | Spring `DataSize`, binary units. Same rule as `chunking` |
+| `deepstorage.storage.allow-layout-change` | `false` | Let a set `chunking`/`chunk-size` replace the recorded one; existing objects keep reading, but do not dedup against new uploads |
 | `server.tomcat.max-swallow-size` | `-1` | §10 |
 | `server.tomcat.threads.max` | `32` | §10 |
 

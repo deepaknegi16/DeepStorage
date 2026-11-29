@@ -10,7 +10,31 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Pipelined blob fsyncs — `pending` · 2026-11-29
+### Content-defined chunking by default, with a recorded store layout — `pending` · 2026-11-29
+
+Closes the "decide the chunking default" step.
+
+- New stores use content-defined chunking. Each store records its `chunking` and `chunk-size` in
+  `<root>/layout.properties` when it is created (staged, fsynced, renamed), and every start reads
+  them back. Left unset, both settings adopt the recorded values; the yaml no longer sets them.
+- A setting that differs from the record refuses to start, naming both layouts. Stored objects
+  would still read, but new uploads would stop deduplicating against them, and nothing would
+  fail. Pass `deepstorage.storage.allow-layout-change=true` to switch on purpose.
+- Existing stores are not switched by an upgrade: one that holds data but has no record predates
+  layouts, so it is recorded as `fixed`, the only default it could have had. An explicit setting
+  still wins. An unreadable record is refused, never overwritten.
+- Checked by hand: a fresh root records `content-defined` (24 MiB of random data → 9 blobs,
+  against 6 fixed), a store with data and no record is recorded `fixed`, and an 8 MB
+  `chunk-size` against a 4 MiB store refuses with a message naming
+  `allow-layout-change`.
+- `e2e.sh` counts blobs at fixed offsets, so it now refuses a content-defined store with a clear
+  message instead of failing check by check; run chunk-service with `chunking=fixed` for it.
+  `durability.sh` creates its store as fixed, then restarts it with the setting unset.
+- Verified: 334 automated tests (+10 in `StoreLayoutTest`); `durability.sh` 26/26 (+5: layout
+  recorded, adopted on restart, a different one refused with the record unchanged); `e2e.sh`
+  63/63; `memory.sh` 5/5 on the new default (13–15 MiB live heap).
+
+### Pipelined blob fsyncs — `9d62ced` · 2026-11-29
 
 - Measured first, as planned. With blob fsync removed entirely as a ceiling, fsync was ~45% of
   upload time in both chunking modes. JDK 25's `force(true)` on macOS turned out to be a full
@@ -212,13 +236,9 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Decide the chunking default.** With pipelining, content-defined uploads (0.59–0.62 s per
-   256 MiB) are faster than fixed uploads were before it, and a 1-byte edit stores 1 new blob
-   instead of 65. What remains against it: ~40% slower than pipelined fixed, and switching an
-   existing store forfeits dedup against content stored the old way. A product decision.
-2. **Multipart upload** (item 6), for very large objects over unreliable links.
-3. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
+1. **Multipart upload** (item 6), for very large objects over unreliable links.
+2. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
    replication.
-4. **Replication** (item 8). Turns the scrub's "missing, report only" and the read path's
+3. **Replication** (item 8). Turns the scrub's "missing, report only" and the read path's
    "corrupt, quarantine until re-upload" into automatic repair from a good copy.
-5. **S3-compatible surface** (item 9).
+4. **S3-compatible surface** (item 9).

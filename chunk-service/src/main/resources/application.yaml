@@ -21,12 +21,18 @@ server:
 deepstorage:
   storage:
     root: ./data
-    chunk-size: 4MB
-    # fixed: cut every chunk-size bytes. content-defined: FastCDC, cut where the content says,
-    # so inserting bytes re-chunks only locally; chunk-size is then the maximum (average 2 MB,
-    # minimum 512 KB at 4MB) and must be a power of two. Switching does not touch stored objects,
-    # but new uploads stop deduplicating against content stored under the other strategy.
-    chunking: fixed
+    # chunk-size and chunking are recorded in <root>/layout.properties when the store is created,
+    # and left unset they adopt the recorded values, so they normally need no setting here.
+    # Uploads only deduplicate against content chunked the same way, so setting either to
+    # something other than the recorded value refuses to start unless allow-layout-change is true.
+    #
+    # content-defined (new stores): FastCDC, cut where the content says, so inserting bytes
+    # re-chunks only locally; chunk-size is the maximum (average 2 MB, minimum 512 KB at 4MB) and
+    # must be a power of two. fixed: cut every chunk-size bytes, ~40% faster on new content.
+    # A store from before layouts were recorded stays fixed.
+    # chunk-size: 4MB
+    # chunking: content-defined
+    allow-layout-change: false
   metadata:
     # rocksdb (persistent, the default) or memory (lost on restart, for throwaway runs only).
     engine: rocksdb

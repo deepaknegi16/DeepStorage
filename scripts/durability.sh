@@ -42,9 +42,12 @@ stop_chunk() { pkill -f "$(basename "$JAR")"; sleep 2; }
 rm -rf "$ROOT"; mkdir -p "$ROOT"
 
 section "first start (empty store)"
-start_chunk || { echo "chunk-service failed to start"; exit 1; }
+# Fixed chunking so the blob counts below are exact. Only this start sets it: every restart
+# after this one leaves it unset and must adopt it from the recorded layout.
+start_chunk --deepstorage.storage.chunking=fixed || { echo "chunk-service failed to start"; exit 1; }
 check "opens an empty metadata store" \
       "$(grep -c 'Metadata store opened.*(0 objects, 0 tracked chunks' "$LOG")" 1
+check "records the store's layout"     "$(grep -c '^chunking=fixed$' "$ROOT/layout.properties")" 1
 
 section "write two objects that share every chunk"
 dd if=/dev/urandom of="$W/in.bin" bs=1m count=9 status=none
@@ -62,6 +65,12 @@ stop_chunk
 start_chunk || { echo "chunk-service failed to restart"; exit 1; }
 check "the reopened store reports the recovered contents" \
       "$(grep -c 'Metadata store opened.*(2 objects, 3 tracked chunks' "$LOG")" 1
+# Unset, the default for a new store would be content-defined; a third upload of the same bytes
+# adding no blobs shows the restart kept cutting them where the recorded layout says.
+curl -sS -o /dev/null -X PUT -T "$W/in.bin" -H 'Content-Type: application/octet-stream' \
+     -H 'Expect:' "$EDGE/objects/tmp/third.bin"
+check "it keeps the recorded chunking: a re-upload dedups" "$(blobs)" 3
+curl -sS -o /dev/null -X DELETE "$EDGE/objects/tmp/third.bin"
 
 section "state after restart"
 check "both objects are still listed"  "$(objects)" 2
@@ -120,6 +129,18 @@ started_exit=$?
 # the cause chain and Boot's failure analyzer, so counting it asserts a formatting detail.
 check "it exits non-zero"                     "$([ "$started_exit" -ne 0 ] && echo yes || echo no)" yes
 check "and says why, naming the real cause"   "$(grep -q 'another chunk-service instance' "$second" && echo yes || echo no)" yes
+rm -f "$second"
+
+section "a different layout is refused"
+stop_chunk
+layout_before=$(digest "$ROOT/layout.properties")
+second=$(mktemp)
+java -jar "$JAR" --deepstorage.storage.root="$ROOT" --server.port=8099 \
+     --deepstorage.storage.chunking=content-defined >"$second" 2>&1
+started_exit=$?
+check "it exits non-zero"                       "$([ "$started_exit" -ne 0 ] && echo yes || echo no)" yes
+check "and names the way to switch on purpose"  "$(grep -q 'allow-layout-change=true' "$second" && echo yes || echo no)" yes
+check "the recorded layout is unchanged"        "$(digest "$ROOT/layout.properties")" "$layout_before"
 rm -f "$second"
 
 printf '\n\033[1m%d passed, %d failed\033[0m\n' "$pass" "$fail"

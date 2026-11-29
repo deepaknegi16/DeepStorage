@@ -72,9 +72,10 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 
 | Property | Default | |
 |---|---|---|
-| `deepstorage.storage.root` | `./data` | chunk-service: holds `blobs/` and `tmp/` |
-| `deepstorage.storage.chunk-size` | `4MB` | chunk-service. Changing it does not rewrite existing objects |
-| `deepstorage.storage.chunking` | `fixed` | chunk-service: `fixed`, or `content-defined` (FastCDC; `chunk-size` is then the maximum and must be a power of two) |
+| `deepstorage.storage.root` | `./data` | chunk-service: holds `blobs/`, `tmp/` and `layout.properties` |
+| `deepstorage.storage.chunking` | recorded; `content-defined` for a new store | chunk-service: `content-defined` (FastCDC; `chunk-size` is then the maximum and must be a power of two) or `fixed`. See *Store layout* |
+| `deepstorage.storage.chunk-size` | recorded; `4MB` for a new store | chunk-service |
+| `deepstorage.storage.allow-layout-change` | `false` | chunk-service: let a set `chunking` or `chunk-size` replace the recorded one |
 | `deepstorage.metadata.engine` | `rocksdb` | chunk-service: `rocksdb` (persistent) or `memory` (lost on restart) |
 | `deepstorage.metadata.directory` | `<storage root>/metadata` | chunk-service |
 | `deepstorage.metadata.sync-writes` | `true` | chunk-service: fsync each metadata write before acknowledging it |
@@ -86,12 +87,27 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 | `deepstorage.chunk-service.base-url` | `http://localhost:8081` | data-service |
 | `server.tomcat.threads.max` | `32` (chunk-service) | One chunk-size buffer per in-flight upload thread, so worst-case upload buffers are `threads.max × chunk-size` |
 
+### Store layout
+
+Uploads only deduplicate against content chunked the same way, so a store records its `chunking`
+and `chunk-size` in `<root>/layout.properties` when it is created, and every start reads them back:
+
+- **Leave both unset** and the recorded values are used. That is the normal case.
+- **Set one that differs** and chunk-service refuses to start, naming both layouts. Stored objects
+  would still read, since each object's chunk list is stored with it, but new uploads would stop
+  sharing chunks with them, and the store would just grow faster without any error.
+- **Switch deliberately** with `deepstorage.storage.allow-layout-change=true`. The new layout is
+  recorded, and only new uploads use it.
+- **New stores** are `content-defined` at 4 MiB. A store from before layouts were recorded (it
+  holds data but has no `layout.properties`) is recorded as `fixed`, the only default it could
+  have had, unless `chunking` is set.
+
 ## Verifying
 
 ```bash
-./mvnw verify                      # 185 unit, slice, and integration tests
+./mvnw verify                      # 334 unit, slice, and integration tests
 scripts/e2e.sh                     # 63 checks against two running services
-scripts/durability.sh              # 21 checks: metadata survives a restart; a kill -9 mid-upload is swept clean
+scripts/durability.sh              # 26 checks: metadata and the store layout survive a restart; a kill -9 mid-upload is swept clean
 scripts/memory.sh                  # 5 checks: 3 GiB through 256 MiB heaps leaves < 64 MiB live heap
 ```
 
@@ -100,7 +116,9 @@ process itself; data-service must already be up. The sharp check in it is not th
 come back but that the *reference counts* do — if counts were lost and rebuilt as 1, deleting one
 of two objects sharing a chunk would unlink a blob the other still needs.
 
-`scripts/e2e.sh` covers the round trip, deterministic chunking, dedup, empty objects,
+`scripts/e2e.sh` counts blobs at fixed 4 MiB offsets, so start chunk-service on a fresh root
+with `--deepstorage.storage.chunking=fixed`; it refuses to run against a content-defined store.
+It covers the round trip, deterministic chunking, dedup, empty objects,
 overwrite, listing, error shapes, container URI handling, and blob reclamation. It counts blob
 files on disk, so pass the storage root if it is not `/tmp/ds-e2e`:
 `scripts/e2e.sh http://localhost:8080 /tmp/ds`.
@@ -220,8 +238,8 @@ chunk 7 after `Content-Length` had already been sent.
   A missing blob can only be reported, not restored: there is no second copy to restore it from.
 - No authentication, no multipart upload, no replication. Only single byte ranges are served as
   `206`; a multi-range request gets the whole object.
-- **Fixed chunking is the default**, so an edited object re-chunks almost entirely. Set
-  `deepstorage.storage.chunking=content-defined` to cut where the content says instead:
+- **New stores use content-defined chunking**, so an edited object re-chunks only around the
+  edit. A store from before layouts were recorded stays on fixed chunking (see *Store layout*):
 
   | 256 MiB object, then a copy with 1 byte inserted at offset 1000 | `fixed` | `content-defined` |
   |---|---|---|
@@ -232,9 +250,9 @@ chunk 7 after `Content-Length` had already been sent.
 
   The trade-off is more, smaller chunks (average ~2.3 MiB at a 4 MiB maximum), so uploads of new
   content are ~40% slower than fixed: partly the extra fsyncs, partly the scan itself (~1.6 GiB/s).
-  That is still faster than fixed chunking was before blob fsyncs were pipelined. Switching never touches
-  stored objects, but content already stored under one strategy does not dedup against uploads
-  under the other.
+  That is still faster than fixed chunking was before blob fsyncs were pipelined. For a store of
+  content that is written once and never edited, `fixed` is the faster choice. Set it when
+  creating the store; changing it later is refused unless `allow-layout-change` is set.
 - The servlet container normalises the request path before any application code runs, and its
   rules are the ones that apply: Tomcat rejects `//` and `%2F` in a path with 400, and resolves
   `.` and `..` segments away, so `PUT /objects/a/../b` stores key `b`. Send canonical keys. Key

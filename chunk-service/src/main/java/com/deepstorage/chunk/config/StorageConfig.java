@@ -17,18 +17,42 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.time.Clock;
+import java.util.stream.Stream;
 
 @Configuration
 public class StorageConfig {
 
     private static final Logger log = LoggerFactory.getLogger(StorageConfig.class);
 
+    /**
+     * The layout in effect: the one recorded with the store, or for a new store the configured
+     * one. Built after both stores are open, since a store with no record is told apart from a new
+     * one by whether it holds anything.
+     */
     @Bean
-    Chunker chunker(StorageProperties properties) {
-        return switch (properties.chunking()) {
-            case FIXED -> new FixedSizeChunker(properties.chunkSizeBytes());
-            case CONTENT_DEFINED -> ContentDefinedChunker.forMaxChunkSize(properties.chunkSizeBytes());
+    StoreLayout storeLayout(StorageProperties properties, BlobStore blobs, MetadataStore metadata) {
+        return StoreLayout.resolve(properties.root(), properties.chunking(), properties.chunkSizeBytes(),
+                properties.allowLayoutChange(), () -> hasData(blobs, metadata));
+    }
+
+    private static boolean hasData(BlobStore blobs, MetadataStore metadata) {
+        if (!metadata.objectsAfter(null, 1).isEmpty()) {
+            return true;
+        }
+        try (Stream<String> hashes = blobs.hashes()) {
+            return hashes.findAny().isPresent();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @Bean
+    Chunker chunker(StoreLayout layout) {
+        return switch (layout.chunking()) {
+            case FIXED -> new FixedSizeChunker(layout.chunkSize());
+            case CONTENT_DEFINED -> ContentDefinedChunker.forMaxChunkSize(layout.chunkSize());
         };
     }
 

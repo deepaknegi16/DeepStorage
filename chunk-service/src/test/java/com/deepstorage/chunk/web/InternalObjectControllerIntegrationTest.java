@@ -49,6 +49,8 @@ class InternalObjectControllerIntegrationTest {
         storageRoot = Files.createTempDirectory("deepstorage-it");
         registry.add("deepstorage.storage.root", () -> storageRoot.toString());
         registry.add("deepstorage.storage.chunk-size", () -> CHUNK + "B");
+        // The tests reason about chunk boundaries at fixed offsets.
+        registry.add("deepstorage.storage.chunking", () -> "fixed");
     }
 
     @Value("${local.server.port}")
