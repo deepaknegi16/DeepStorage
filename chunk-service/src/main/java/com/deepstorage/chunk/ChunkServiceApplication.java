@@ -1,6 +1,7 @@
 package com.deepstorage.chunk;
 
 import com.deepstorage.chunk.config.MetadataProperties;
+import com.deepstorage.chunk.config.MultipartProperties;
 import com.deepstorage.chunk.config.ScrubProperties;
 import com.deepstorage.chunk.config.StorageProperties;
 import com.deepstorage.chunk.config.SweepProperties;
@@ -11,7 +12,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 
 @SpringBootApplication
 @EnableConfigurationProperties({StorageProperties.class, MetadataProperties.class, SweepProperties.class,
-        ScrubProperties.class})
+        ScrubProperties.class, MultipartProperties.class})
 @EnableScheduling
 public class ChunkServiceApplication {
 

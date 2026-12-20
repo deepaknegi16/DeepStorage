@@ -1,6 +1,10 @@
 package com.deepstorage.data.web;
 
+import com.deepstorage.common.api.CompleteMultipartUploadRequest;
 import com.deepstorage.common.api.ListObjectsResponse;
+import com.deepstorage.common.api.ListPartsResponse;
+import com.deepstorage.common.api.MultipartUpload;
+import com.deepstorage.common.api.UploadedPart;
 import com.deepstorage.common.api.ObjectMetadata;
 import com.deepstorage.common.api.ObjectSummary;
 import com.deepstorage.data.client.ChunkServiceClient;
@@ -33,6 +37,7 @@ import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -240,5 +245,105 @@ class ObjectControllerTest {
         mvc.perform(get("/objects/k.bin"))
                 .andExpect(status().isBadGateway())
                 .andExpect(jsonPath("$.title").value("Storage unavailable"));
+    }
+
+    // --- multipart -----------------------------------------------------------------------------
+
+    private static final String UPLOAD_ID = "0123456789abcdef0123456789abcdef";
+
+    @Test
+    @DisplayName("POST ?uploads starts an upload, carrying the request's Content-Type as the object's")
+    void initiatesUpload() throws Exception {
+        when(storage.initiateUpload("videos/movie.mp4", "video/mp4"))
+                .thenReturn(new MultipartUpload(UPLOAD_ID, "videos/movie.mp4", "video/mp4", NOW, NOW));
+
+        mvc.perform(post("/objects/videos/movie.mp4").param("uploads", "").contentType("video/mp4"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.uploadId").value(UPLOAD_ID))
+                .andExpect(jsonPath("$.key").value("videos/movie.mp4"));
+    }
+
+    @Test
+    @DisplayName("PUT ?uploadId&partNumber streams a part and returns its ETag")
+    void uploadsPart() throws Exception {
+        when(storage.uploadPart(eq("k.bin"), eq(UPLOAD_ID), eq(3), anyLong(), any(InputStream.class)))
+                .thenReturn(new UploadedPart(3, 7, "beef", NOW));
+
+        mvc.perform(put("/objects/k.bin").param("uploadId", UPLOAD_ID).param("partNumber", "3")
+                        .contentType(MediaType.APPLICATION_OCTET_STREAM).content("payload"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("ETag", "\"sha256:beef\""))
+                .andExpect(jsonPath("$.partNumber").value(3));
+        verify(storage, never()).upload(anyString(), any(), anyLong(), any(InputStream.class));
+    }
+
+    @Test
+    @DisplayName("a part PUT without partNumber is refused, never stored as the whole object")
+    void partWithoutNumberIsRefused() throws Exception {
+        mvc.perform(put("/objects/k.bin").param("uploadId", UPLOAD_ID)
+                        .contentType(MediaType.APPLICATION_OCTET_STREAM).content("payload"))
+                .andExpect(status().isBadRequest());
+        verify(storage, never()).upload(anyString(), any(), anyLong(), any(InputStream.class));
+    }
+
+    @Test
+    @DisplayName("a form-encoded part is refused like a form-encoded object")
+    void formEncodedPartIsRefused() throws Exception {
+        mvc.perform(put("/objects/k.bin").param("uploadId", UPLOAD_ID).param("partNumber", "1")
+                        .contentType(MediaType.APPLICATION_FORM_URLENCODED).content("a=b"))
+                .andExpect(status().isUnsupportedMediaType());
+        verify(storage, never()).uploadPart(anyString(), anyString(), anyInt(), anyLong(), any(InputStream.class));
+    }
+
+    @Test
+    @DisplayName("GET ?uploadId lists parts rather than downloading the object")
+    void listsParts() throws Exception {
+        when(storage.listParts("k.bin", UPLOAD_ID)).thenReturn(new ListPartsResponse(UPLOAD_ID, "k.bin",
+                List.of(new UploadedPart(1, 5, "aa", NOW))));
+
+        mvc.perform(get("/objects/k.bin").param("uploadId", UPLOAD_ID))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.parts[0].partNumber").value(1));
+        verify(storage, never()).download(anyString(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("POST ?uploadId completes, returning the summary with the multipart ETag")
+    void completesUpload() throws Exception {
+        when(storage.completeUpload(eq("k.bin"), eq(UPLOAD_ID), any(CompleteMultipartUploadRequest.class)))
+                .thenReturn(new ObjectMetadata("k.bin", 10, "c0ffee", "video/mp4", NOW, List.of("a".repeat(64)), 2));
+
+        mvc.perform(post("/objects/k.bin").param("uploadId", UPLOAD_ID)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"parts\":[{\"partNumber\":1,\"etag\":\"aa\"},{\"partNumber\":2,\"etag\":\"bb\"}]}"))
+                .andExpect(status().isCreated())
+                .andExpect(header().string("ETag", "\"sha256:c0ffee-2\""))
+                .andExpect(jsonPath("$.parts").value(2))
+                .andExpect(jsonPath("$.chunkHashes").doesNotExist());
+
+        ArgumentCaptor<CompleteMultipartUploadRequest> sent = ArgumentCaptor.forClass(CompleteMultipartUploadRequest.class);
+        verify(storage).completeUpload(eq("k.bin"), eq(UPLOAD_ID), sent.capture());
+        assertEqualsKey("bb", sent.getValue().parts().get(1).etag());
+    }
+
+    @Test
+    @DisplayName("DELETE ?uploadId aborts the upload and never deletes the object")
+    void abortsUpload() throws Exception {
+        mvc.perform(delete("/objects/k.bin").param("uploadId", UPLOAD_ID)).andExpect(status().isNoContent());
+
+        verify(storage).abortUpload("k.bin", UPLOAD_ID);
+        verify(storage, never()).delete(anyString());
+    }
+
+    @Test
+    @DisplayName("a storage 404 for an unknown upload is forwarded verbatim")
+    void unknownUploadForwarded() throws Exception {
+        byte[] problem = "{\"title\":\"Upload not found\"}".getBytes();
+        when(storage.listParts("k.bin", UPLOAD_ID))
+                .thenThrow(new UpstreamProblemException(HttpStatus.NOT_FOUND, MediaType.APPLICATION_PROBLEM_JSON, problem));
+
+        mvc.perform(get("/objects/k.bin").param("uploadId", UPLOAD_ID))
+                .andExpect(status().isNotFound())
+                .andExpect(content().bytes(problem));
     }
 }

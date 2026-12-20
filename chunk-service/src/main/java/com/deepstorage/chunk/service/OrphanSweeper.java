@@ -34,7 +34,8 @@ import java.util.stream.Stream;
  * <ul>
  *   <li><strong>The in-memory engine.</strong> Its metadata does not survive a restart, so every
  *       blob from a previous run would look unreferenced. The sweeper is built disabled.</li>
- *   <li><strong>Empty metadata with blobs on disk.</strong> Far more likely a mistyped metadata
+ *   <li><strong>Empty metadata with blobs on disk</strong> (no objects and no multipart uploads
+ *       in progress). Far more likely a mistyped metadata
  *       directory, which RocksDB would silently create empty, than a store whose every object was
  *       deleted while every unlink failed. Refused with a warning; such blobs need removing by
  *       hand.</li>
@@ -134,7 +135,7 @@ public final class OrphanSweeper {
     }
 
     private boolean metadataLooksMissing() throws IOException {
-        if (!metadata.list("", 1).objects().isEmpty()) {
+        if (!metadata.list("", 1).objects().isEmpty() || !metadata.uploadsAfter(null, 1).isEmpty()) {
             return false;
         }
         try (Stream<String> hashes = blobs.hashes()) {

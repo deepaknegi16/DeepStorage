@@ -1,6 +1,6 @@
 # DeepStorage — Low Level Design
 
-**Status:** Milestone 1 implemented and verified; metadata persistence and in-memory pins added · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-10-24
+**Status:** Milestone 1 implemented and verified; persistence, verified reads, range reads, scrub, content-defined chunking and multipart upload added since · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-12-20
 
 Companion to the [HLD](HLD.md), which covers context and rationale. This document covers
 mechanics: types, contracts, algorithms, concurrency, failure handling, and the test that pins
@@ -19,26 +19,31 @@ DeepStorage/
 │       ├── ObjectMetadata        internal DTO + KV value (carries chunkHashes)
 │       ├── ObjectSummary         public projection (no chunkHashes)
 │       ├── ListObjectsResponse   prefix, objects, truncated
+│       ├── MultipartUpload, UploadedPart, ListPartsResponse,
+│       │   CompleteMultipartUploadRequest   the multipart wire DTOs
 │       ├── ObjectKeys            normalise / validate; pure
 │       └── InternalHeaders       header name constants for the internal hop
 ├── chunk-service/                Spring Boot app, :8081
 │   └── com.deepstorage.chunk
-│       ├── config/               StorageProperties, StoreLayout, MetadataProperties, StorageConfig
+│       ├── config/               StorageProperties, StoreLayout, MetadataProperties,
+│       │                         MultipartProperties, StorageConfig
 │       ├── chunk/                ChunkSink, Chunker, FixedSizeChunker, ContentDefinedChunker
 │       ├── blob/                 BlobStore, FileSystemBlobStore
 │       ├── metadata/             MetadataStore, InMemoryMetadataStore,
-│       │                         RocksDbMetadataStore, MetadataCodec
-│       ├── service/              ObjectStorageService, ObjectReadHandle
-│       └── web/                  InternalObjectController, ApiExceptionHandler,
-│                                 ObjectNotFoundException
+│       │                         RocksDbMetadataStore, MetadataCodec,
+│       │                         PartMetadata, UploadNotFoundException
+│       ├── service/              ObjectStorageService, ObjectReadHandle,
+│       │                         MultipartUploadService, InvalidPartException
+│       └── web/                  InternalObjectController, InternalUploadController,
+│                                 ApiExceptionHandler, ObjectNotFoundException
 ├── data-service/                 Spring Boot app, :8080
 │   └── com.deepstorage.data
 │       ├── config/               DeepStorageProperties, ChunkServiceClientConfig
 │       ├── client/               ChunkServiceClient, UpstreamProblemException
 │       └── web/                  ObjectController, ApiExceptionHandler
 └── scripts/
-    ├── e2e.sh                    63 checks against two running services
-    ├── durability.sh             26 checks; restarts and kills chunk-service itself
+    ├── e2e.sh                    86 checks against two running services
+    ├── durability.sh             35 checks; restarts and kills chunk-service itself
     └── memory.sh                 5 checks; live heap after 3 GiB through 256 MiB heaps
 ```
 
@@ -109,6 +114,16 @@ public interface MetadataStore {
     List<String> release(List<String> hashes);           // pin-- per occurrence → orphans
     List<String> commit(ObjectMetadata metadata);        // pins → committed; release PREVIOUS → orphans
     Optional<DeleteResult> delete(String key);
+
+    // multipart (§8.7)
+    void createUpload(MultipartUpload upload);
+    Optional<MultipartUpload> getUpload(String uploadId);
+    List<MultipartUpload> uploadsAfter(String afterUploadId, int limit);
+    Optional<List<PartMetadata>> parts(String uploadId);
+    List<String> commitPart(PartMetadata part);          // pins → committed, held by the part; replaced part → orphans
+    CompleteResult completeUpload(String uploadId,       // assemble runs under the lock; one atomic write
+            Function<List<PartMetadata>, ObjectMetadata> assemble);
+    Optional<List<String>> abortUpload(String uploadId, Predicate<MultipartUpload> onlyIf);
 }
 ```
 
@@ -396,12 +411,18 @@ semantics, and `invariantHoldsUnderConcurrentMutation` — 16 threads × 400 mix
 
 ## 6. `RocksDbMetadataStore`
 
-The default implementation. Two column families mirror the interface's two keyspaces:
+The default implementation. Four column families mirror the interface's keyspaces:
 
 | Column family | Key | Value |
 |---|---|---|
 | `objects` | UTF-8 object key | `MetadataCodec` object record |
-| `chunk_refs` | raw 32-byte chunk hash | big-endian `i64` count of **committed** occurrences |
+| `chunk_refs` | raw 32-byte chunk hash | big-endian `i64` count of **committed** occurrences, objects and parts alike |
+| `uploads` | raw 16-byte upload id | `MetadataCodec` upload record |
+| `parts` | raw 16-byte upload id + big-endian `i32` part number | `MetadataCodec` part record |
+
+Fixed-width part keys make an upload's parts one contiguous range in part-number order, read with
+a prefix seek and an upper bound. Column families are created when missing, so a store from before
+multipart uploads opens unchanged.
 
 Pins are not stored here: they live in the same in-memory `PinTable` the in-memory store uses,
 under the same lock, and the orphan decision reads both. `retain`, `getAndRetain` and `release`
@@ -489,6 +510,16 @@ i32   chunk count
 32B   chunk hash, raw          x chunk count, in order
 32B   etag, raw
 ```
+
+**Version 2** appends an `i32` part count, for objects assembled from a multipart upload. It is
+written only for those: every other object is still version 1, byte for byte, so a store that
+never completes a multipart upload stays readable by older builds. A version 2 record with a part
+count below 1 is refused as corrupt.
+
+Upload record (keyed by upload id): `u8` version 1, `utf` key, `utf` contentType, `i64`+`i32`
+createdAt, `i64`+`i32` updatedAt. Part record (keyed by upload id and number): `u8` version 1,
+`i64` size, `i64`+`i32` createdAt, `i32` chunk count, 32 B per chunk hash, 32 B etag. Each has its
+own version byte and refuses one it does not know.
 
 The etag trails the chunk list so decoding is a single forward pass with no seeking. Reference
 counts are a big-endian `i64` — eight bytes because a count is the number of chunk *occurrences*,
@@ -768,6 +799,67 @@ no switch to turn it off.
 
 ---
 
+### 8.7 Multipart uploads — `MultipartUploadService`
+
+**Parts hold committed references.** A part is written by `ObjectStorageService.storeThenCommit`,
+the pipeline `ingest` itself now delegates to: chunk, pin, stage, sync and publish each blob, then
+hand over to a committer once every blob is durable. For a whole object the committer is
+`commit`; for a part it is `commitPart`, which converts the pins into committed references held by
+the part, in one batch that also stores the part record and moves the upload's `updatedAt`. Every
+failure path, the unwind included, is therefore the one §8.2 already describes. Pins would not
+do: they are lost on restart, which is exactly what a resumable upload must survive, and the sweep
+would then reclaim acknowledged parts.
+
+**Replacing a part** releases the old part's references in the same batch, so a retry of part 3
+costs nothing beyond its own new chunks.
+
+**Completion is one atomic step under the metadata lock.** `completeUpload(id, assemble)` reads the
+upload and its parts, calls `assemble` with them, and writes one batch that:
+
+1. installs the object, incrementing a reference per occurrence in its chunk list;
+2. decrements every stored part's chunks, listed or not, so unlisted parts' chunks become orphans;
+3. decrements the version of the key it replaces, as `commit` does;
+4. deletes the upload and part records.
+
+Increments come first, so a chunk the object takes from a part goes `n → n+1 → n` and is never
+reported as an orphan. The store refuses an assembly whose key is not the upload's, or which
+references a chunk more often than the parts hold it (`PartMetadata.requireDrawnFrom`): either
+would count references against blobs nobody wrote.
+
+`assemble` is the service's: it checks the listed part numbers are strictly ascending, that each is
+stored, and that each ETag matches the stored part's, then concatenates the chunk lists and
+computes the ETag. Running it under the lock is what makes the ETag check mean something. Checked
+first and committed later, a concurrent re-upload of a part could land between the two, and the
+object would contain bytes whose ETag the client never saw. It is pure computation (at most 10,000
+digests of 32 bytes), so holding the lock for it costs little.
+
+**The ETag** is `SHA-256(d1 ‖ d2 ‖ … ‖ dN)` over the listed parts' raw digests, stored with
+`parts = N` and rendered `"sha256:<hex>-N"`. The suffix keeps it a strong, unique validator
+(`If-Range` works unchanged) while saying plainly that it is not `sha256sum` of the object. The
+alternative, a digest of the object's bytes, needs every byte read back during the completion
+request.
+
+**Ids and keys.** An upload id is 128 bits from `SecureRandom`, as 32 hex characters. Every request
+names the key too, and `requireUpload` treats an id under the wrong key as not found, checked
+before a part's body is read. A malformed id is simply absent in both stores; nothing parses it
+further.
+
+**Expiry.** `expireIdleUploads` runs on a schedule (`reap-interval`, default hourly), pages through
+uploads, and aborts each one idle past `expire-after` (default 7 days) with
+`abortUpload(id, u -> u.updatedAt() < cutoff)`. The predicate is evaluated under the lock, so an
+upload that stores a part between being listed and being aborted survives. Idleness is measured
+from the last part, so a slow upload that keeps making progress is never cut off.
+
+**The sweep and the scrub.** Part chunks are committed, so `isReferenced` and `isCommitted` see
+them: the sweep keeps their blobs and the scrub checks them. `metadataLooksMissing` counts an
+upload in progress as metadata, so a store holding only uploads still sweeps. The scrub's
+`affectedObjects` names objects only; a damaged part chunk is reported by hash, not by upload.
+
+**Tests:** the multipart section of `MetadataStoreContractTest` (18 cases × 2 stores, plus a
+16-thread invariant over objects and stored parts), `RocksDbMetadataStoreTest.Persistence`
+(`uploadsSurviveRestart`, `abortIsDurable`, `partsAreScopedToTheirUpload`), `MultipartUploadServiceTest`
+(21, real blobs), `OrphanSweeperTest.keepsMultipartParts`, `InternalUploadControllerIntegrationTest`.
+
 ## 9. HTTP layer
 
 ### 9.1 Public API (data-service)
@@ -780,8 +872,13 @@ no switch to turn it off.
 | `HEAD` | `/objects/{*key}` | `200`, no body | Own mapping |
 | `DELETE` | `/objects/{*key}` | `204` | `404` if absent |
 | `GET` | `/objects?prefix=&limit=` | `200` + `ListObjectsResponse` | `limit` default 1000 |
+| `POST` | `/objects/{*key}?uploads` | `201` + `MultipartUpload` | Request `Content-Type` becomes the object's |
+| `PUT` | `/objects/{*key}?uploadId=&partNumber=` | `200` + `UploadedPart`, `ETag` | Raw body; replaces a part with the same number |
+| `GET` | `/objects/{*key}?uploadId=` | `200` + `ListPartsResponse` | Parts in number order |
+| `POST` | `/objects/{*key}?uploadId=` | `201` + `ObjectSummary`, `ETag` | JSON part list; `400` with `partNumber` for a bad one |
+| `DELETE` | `/objects/{*key}?uploadId=` | `204` | Aborts |
 
-Four routing details that each have a failure mode:
+Five routing details that each have a failure mode:
 
 - **`HEAD` needs its own mapping.** Spring will otherwise service it from the `GET` handler and
   discard the body — on a proxy that means pulling the whole object across the network to
@@ -794,7 +891,12 @@ Four routing details that each have a failure mode:
 - **Form encodings are refused with 415.** Tomcat parses an
   `application/x-www-form-urlencoded` body into request parameters *before* a handler runs,
   leaving `getInputStream()` empty — so accepting one would store a zero-byte object and report
-  success. This is also why `curl -d` must never be used against this API.
+  success. This is also why `curl -d` must never be used against this API. Part `PUT`s are
+  refused the same way.
+- **The plain object routes declare `params = "!uploadId"`.** Without it a part `PUT` that
+  forgot `partNumber` would match the object `PUT` and overwrite the object with one part's
+  bytes; with it, no route matches and the request is a `400`. `partWithoutNumberIsRefused`
+  asserts the object route is never reached.
 
 ### 9.2 Internal API (chunk-service)
 
@@ -804,6 +906,11 @@ parameter avoids container path handling entirely — no encoded-slash rejection
 — for keys that are perfectly legal objects. The object's own content type travels in
 `X-DeepStorage-Object-Content-Type`, because `Content-Type` on that request describes the body
 (always `application/octet-stream`).
+
+Multipart lives under `/internal/uploads`, again with `?key=`: `POST` (create, content type in the
+same header), `PUT /{uploadId}/parts/{n}`, `GET /{uploadId}`, `POST /{uploadId}/complete` (JSON
+body), `DELETE /{uploadId}`. The client builds the id into the path with `pathSegment`, so it is
+percent-encoded as one segment and cannot reach another route (`uploadIdIsEncoded`).
 
 ### 9.5 Range reads
 
@@ -944,23 +1051,25 @@ clearer and free of the converter's length quirk.
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
 | `ContentDefinedChunkerTest` | 17 | Frozen boundaries, edit locality against fixed chunking, bounds, mean size, read-granularity independence, zeros dedup |
 | `FileSystemBlobStoreTest` | 19 | Fan-out path, stage/sync/publish/discard, `size`, quarantine kept outside the swept tree, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
-| `MetadataStoreContractTest` | 43 **× 2 stores** | **Overwrite orphan set**, `isCommitted` ignoring pins, paging committed chunks and objects, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant — asserted of the in-memory *and* RocksDB implementations |
-| `RocksDbMetadataStoreTest.Persistence` | 10 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock |
-| `MetadataCodecTest` | 25 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records |
+| `MetadataStoreContractTest` | 62 **× 2 stores** | **Overwrite orphan set**, `isCommitted` ignoring pins, paging committed chunks and objects, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant; multipart: committed part references, replacement, atomic completion and its refusals, conditional abort, a 16-thread invariant over objects and parts — asserted of the in-memory *and* RocksDB implementations |
+| `RocksDbMetadataStoreTest.Persistence` | 14 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock; **an upload and its parts survive a restart and complete after it**; a durable abort; parts scoped to their upload; malformed ids absent |
+| `MetadataCodecTest` | 32 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records; version 2 multipart objects, **single-upload objects still version 1 byte for byte**, upload and part records |
 | `RangeRequestTest` | 32 | RFC 9110 single ranges, suffixes, clamping, saturation, unsatisfiable cases, ignored forms, `If-Range` strong comparison |
 | `IntegrityScrubberTest` | 7 | Healthy, missing with affected objects, corrupt then repaired, pinned-only not expected, paging, disabled, throttle |
-| `OrphanSweeperTest` | 8 | Reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
+| `MultipartUploadServiceTest` | 21 | Real chunker + blob store + KV: out-of-order round trip, the composite ETag, parts durable before completion, retry replacement, unlisted parts and replaced objects reclaimed, dedup across parts, stale/missing/out-of-order refusals leaving the upload intact, both ETag forms, part-number bounds, uploads bound to their key, abort keeping shared blobs, **a part racing an abort unwinding to nothing**, ranges across part boundaries, idle expiry sparing active uploads, paging |
+| `OrphanSweeperTest` | 9 | Keeps a multipart upload's part blobs with no object in the store, reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
 | `ObjectStorageServiceTest` | 37 | Real chunker + blob store + KV together: round trip, **pipelined writes: commit waits for durability, a failed fsync or an abort unwinds cleanly, repeats staged once, in-flight bounded**, the same under content-defined chunking incl. ranges at every variable boundary and an edited copy adding ≤3 blobs, dangling-reference verdict, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
 | `StoreLayoutTest` | 10 | New-store defaults, an unrecorded store with data staying fixed, adopting a recorded layout, **refusing a different one with the record unchanged**, a deliberate change, an unreadable record refused |
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
 | `ApiExceptionHandlerTest` (both services) | 2 + 3 | A failure after the response is committed is rethrown so the connection aborts |
+| `InternalUploadControllerIntegrationTest` | 4 | Real HTTP under content-defined chunking: a full cycle in both framings with `If-Range` on the multipart ETag, `404` for unknown/wrong-key/malformed ids, `400` naming the part, abort reclaiming blobs |
 | `InternalObjectControllerIntegrationTest` | 15 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range`, a corrupt chunk aborting the download, the scrub endpoint |
-| `ObjectControllerTest` | 15 | Routing, key capture, HEAD not downloading, route precedence, error forwarding, `Range`/`If-Range` passed through |
-| `ChunkServiceClientTest` | 3 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range` |
-| **Total automated** | **334** | |
-| `scripts/e2e.sh` | 63 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload, a scrub finding unread damage |
+| `ObjectControllerTest` | 23 | Routing, key capture, HEAD not downloading, route precedence, error forwarding, `Range`/`If-Range` passed through; each multipart route, a part without `partNumber` refused, form-encoded parts refused |
+| `ChunkServiceClientTest` | 9 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range`; multipart paths and bodies, the upload id confined to its segment, JSON without `parts` reading as a single upload |
+| **Total automated** | **423** | |
+| `scripts/e2e.sh` | 86 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload, a scrub finding unread damage; a multipart upload end to end, its ETag recomputed independently, and an abort |
 | `scripts/memory.sh` | 5 checks | Both services under `-Xmx256m`: 3 GiB of round trips byte-identical, no OOM, live heap under 64 MiB |
-| `scripts/durability.sh` | 26 checks | Restarts chunk-service; asserts recovery, and that an unset `chunking` adopts the recorded layout while a different one is refused; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
+| `scripts/durability.sh` | 35 checks | Restarts chunk-service; asserts recovery, a multipart upload resumed across the restart, and that an unset `chunking` adopts the recorded layout while a different one is refused; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
 
 Three deliberate choices about *how* these test:
 
@@ -1039,6 +1148,8 @@ not reach.
 | `deepstorage.storage.chunking` | unset: recorded, or `content-defined` for a new store | `content-defined` (§3.1; `chunk-size` is then the maximum and must be a power of two) or `fixed`. A value differing from the record refuses to start (§3.2) |
 | `deepstorage.storage.chunk-size` | unset: recorded, or `4MB` for a new store | Spring `DataSize`, binary units. Same rule as `chunking` |
 | `deepstorage.storage.allow-layout-change` | `false` | Let a set `chunking`/`chunk-size` replace the recorded one; existing objects keep reading, but do not dedup against new uploads |
+| `deepstorage.multipart.expire-after` | `7d` | Abort an upload once no part has been stored for this long (§8.7) |
+| `deepstorage.multipart.reap-initial-delay` / `reap-interval` | `10m` / `1h` | Before the first expiry pass, and between the end of one and the start of the next |
 | `server.tomcat.max-swallow-size` | `-1` | §10 |
 | `server.tomcat.threads.max` | `32` | §10 |
 

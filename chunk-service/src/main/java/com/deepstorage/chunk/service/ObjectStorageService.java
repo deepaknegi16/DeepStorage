@@ -83,6 +83,50 @@ public class ObjectStorageService {
      * this upload wrote.
      */
     public ObjectMetadata ingest(String key, String contentType, InputStream in) throws IOException {
+        return storeThenCommit(key, in, (size, sha256, chunkHashes) -> {
+            ObjectMetadata stored = new ObjectMetadata(
+                    key,
+                    size,
+                    sha256,
+                    contentType == null || contentType.isBlank() ? DEFAULT_CONTENT_TYPE : contentType,
+                    Instant.now(clock),
+                    chunkHashes);
+            return new Committed<>(stored, metadata.commit(stored));
+        });
+    }
+
+    /**
+     * Turns the chunks a stream was stored as into durable metadata. Called once all of the
+     * stream's blobs are durable, with one pin held per occurrence in {@code chunkHashes}.
+     */
+    @FunctionalInterface
+    interface Committer<T> {
+        /**
+         * Commits, converting the pins into committed references, and returns what the caller
+         * reports. If it throws, it must have changed nothing: the pins are then released.
+         *
+         * @param sha256 hex SHA-256 of the whole stream
+         */
+        Committed<T> commit(long size, String sha256, List<String> chunkHashes);
+    }
+
+    /** @param orphans hashes the commit orphaned, which are unlinked before returning */
+    record Committed<T>(T result, List<String> orphans) {
+    }
+
+    /**
+     * The write path every upload shares, whole objects and multipart parts alike: chunks
+     * {@code in}, pins and stores each chunk, waits until every blob is durable, then hands over to
+     * {@code committer}.
+     *
+     * <p>On any failure every chunk pinned so far is released and the blobs that become
+     * unreferenced are unlinked, so a failed upload leaves the store exactly as it was. The pins
+     * are what make that safe: until they are dropped, no concurrent operation can reclaim a blob
+     * this upload wrote.
+     *
+     * @param label names the upload in logs
+     */
+    <T> T storeThenCommit(String label, InputStream in, Committer<T> committer) throws IOException {
         // Both digests are locals. A shared MessageDigest field would be mutated by every
         // concurrent upload at once and produce hashes belonging to no object in particular.
         MessageDigest objectDigest = newSha256();
@@ -106,24 +150,17 @@ public class ObjectStorageService {
             // Every blob durable and in place before the commit, so a 201 never outlives its data.
             writes.awaitAll();
 
-            ObjectMetadata stored = new ObjectMetadata(
-                    key,
-                    size,
-                    hex.formatHex(objectDigest.digest()),
-                    contentType == null || contentType.isBlank() ? DEFAULT_CONTENT_TYPE : contentType,
-                    Instant.now(clock),
-                    retained);
-
-            unlinkOrphans(metadata.commit(stored));
+            Committed<T> result = committer.commit(size, hex.formatHex(objectDigest.digest()), List.copyOf(retained));
             committed = true;
-            log.debug("Stored {} ({} bytes, {} chunks, {} new blobs)", key, size, retained.size(), writes.written);
-            return stored;
+            unlinkOrphans(result.orphans());
+            log.debug("Stored {} ({} bytes, {} chunks, {} new blobs)", label, size, retained.size(), writes.written);
+            return result.result();
         } finally {
             if (!committed) {
                 // Let in-flight publishes land first, so none can rename a blob into place after
                 // the unwind has decided it is reclaimable.
                 writes.awaitQuietly();
-                unwind(key, retained);
+                unwind(label, retained);
             }
         }
     }
@@ -284,7 +321,7 @@ public class ObjectStorageService {
      * forgotten the chunk, so no object can reach it. Worth logging, not worth failing an
      * otherwise successful request over.
      */
-    private void unlinkOrphans(List<String> orphans) {
+    void unlinkOrphans(List<String> orphans) {
         for (String hash : orphans) {
             try {
                 if (!reclaimIfUnreferenced(hash)) {

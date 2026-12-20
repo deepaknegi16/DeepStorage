@@ -13,7 +13,11 @@ import java.util.List;
  *
  * <p>Empty objects are represented by an empty chunk list, not by a zero-length chunk.
  *
- * @param etag hex SHA-256 of the whole object
+ * @param etag  hex SHA-256 of the whole object when {@code parts} is 0; for an object assembled
+ *              from a multipart upload, hex SHA-256 over its parts' raw SHA-256 digests in order
+ * @param parts 0 for an object stored by a single upload, otherwise how many parts it was
+ *              assembled from. Boxed so that JSON without the field, from a build that predates
+ *              multipart uploads, still reads: absent means 0
  */
 public record ObjectMetadata(
         String key,
@@ -21,13 +25,26 @@ public record ObjectMetadata(
         String etag,
         String contentType,
         Instant createdAt,
-        List<String> chunkHashes) {
+        List<String> chunkHashes,
+        Integer parts) {
 
     public ObjectMetadata {
         chunkHashes = List.copyOf(chunkHashes);
+        if (parts == null) {
+            parts = 0;
+        }
+        if (parts < 0) {
+            throw new IllegalArgumentException("parts must not be negative, was " + parts);
+        }
+    }
+
+    /** An object stored by a single upload. */
+    public ObjectMetadata(String key, long size, String etag, String contentType, Instant createdAt,
+                          List<String> chunkHashes) {
+        this(key, size, etag, contentType, createdAt, chunkHashes, 0);
     }
 
     public ObjectSummary toSummary() {
-        return new ObjectSummary(key, size, etag, contentType, createdAt);
+        return new ObjectSummary(key, size, etag, contentType, createdAt, parts);
     }
 }

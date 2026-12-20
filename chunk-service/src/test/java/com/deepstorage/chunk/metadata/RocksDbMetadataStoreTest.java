@@ -1,5 +1,6 @@
 package com.deepstorage.chunk.metadata;
 
+import com.deepstorage.common.api.MultipartUpload;
 import com.deepstorage.common.api.ObjectMetadata;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -111,6 +112,96 @@ class RocksDbMetadataStoreTest extends MetadataStoreContractTest {
                 assertEquals(2, reopened.refCount(a), "an occurrence count must survive");
                 assertEquals(1, reopened.refCount(b));
                 assertEquals(1, reopened.objectCount());
+            }
+        }
+
+        @Test
+        @DisplayName("an upload and its parts survive a restart, and complete afterwards")
+        void uploadsSurviveRestart() {
+            dir = tempDir.resolve("uploads");
+            String a = hash("A");
+            String b = hash("B");
+            String id = hash("upload").substring(0, 32);
+            Instant t0 = Instant.parse("2026-12-01T00:00:00.25Z");
+            MultipartUpload upload = new MultipartUpload(id, "movie.mp4", "video/mp4", t0, t0);
+            PartMetadata one = new PartMetadata(id, 1, 4096, hash("p1"), t0.plusSeconds(5), List.of(a, b));
+
+            try (RocksDbMetadataStore first = open(true)) {
+                first.createUpload(upload);
+                first.retain(a);
+                first.retain(b);
+                first.commitPart(one);
+            }
+
+            try (RocksDbMetadataStore reopened = open(true)) {
+                assertEquals(Optional.of(upload.touchedAt(t0.plusSeconds(5))), reopened.getUpload(id));
+                assertEquals(Optional.of(List.of(one)), reopened.parts(id));
+                assertEquals(1, reopened.committedRefCount(a), "a part's references are durable");
+
+                reopened.retain(a);
+                reopened.commitPart(new PartMetadata(id, 2, 4096, hash("p2"), t0.plusSeconds(9), List.of(a)));
+                MetadataStore.CompleteResult done = reopened.completeUpload(id, parts -> new ObjectMetadata(
+                        "movie.mp4", 8192, hash("composite"), "video/mp4", t0.plusSeconds(10),
+                        parts.stream().flatMap(p -> p.chunkHashes().stream()).toList(), parts.size()));
+                assertEquals(List.of(), done.orphans());
+            }
+
+            try (RocksDbMetadataStore again = open(true)) {
+                ObjectMetadata movie = again.get("movie.mp4").orElseThrow();
+                assertEquals(List.of(a, b, a), movie.chunkHashes());
+                assertEquals(2, movie.parts());
+                assertEquals(Optional.empty(), again.getUpload(id));
+                assertEquals(Map.of(a, 2, b, 1), again.refCounts());
+            }
+        }
+
+        @Test
+        @DisplayName("an abort is durable: the parts' references do not come back")
+        void abortIsDurable() {
+            dir = tempDir.resolve("abort");
+            String a = hash("A");
+            String id = hash("upload").substring(0, 32);
+
+            try (RocksDbMetadataStore first = open(true)) {
+                first.createUpload(new MultipartUpload(id, "k", "x/y", Instant.EPOCH, Instant.EPOCH));
+                first.retain(a);
+                first.commitPart(new PartMetadata(id, 1, 1, hash("p"), Instant.EPOCH, List.of(a)));
+                assertEquals(List.of(a), first.abortUpload(id, u -> true).orElseThrow());
+            }
+
+            try (RocksDbMetadataStore reopened = open(true)) {
+                assertEquals(Optional.empty(), reopened.getUpload(id));
+                assertEquals(List.of(), reopened.uploadsAfter(null, 10));
+                assertEquals(Map.of(), reopened.refCounts());
+            }
+        }
+
+        @Test
+        @DisplayName("parts of different uploads never mix, whatever their ids share")
+        void partsAreScopedToTheirUpload() {
+            dir = tempDir.resolve("scoped");
+            String low = "0000000000000000000000000000000a";
+            String high = "0000000000000000000000000000000b";
+            try (RocksDbMetadataStore store = open(false)) {
+                for (String id : List.of(low, high)) {
+                    store.createUpload(new MultipartUpload(id, "k", "x/y", Instant.EPOCH, Instant.EPOCH));
+                    store.retain(hash(id));
+                    store.commitPart(new PartMetadata(id, 1, 1, hash("p"), Instant.EPOCH, List.of(hash(id))));
+                }
+                assertEquals(List.of(hash(low)), store.parts(low).orElseThrow().getFirst().chunkHashes());
+                assertEquals(List.of(hash(high)), store.parts(high).orElseThrow().getFirst().chunkHashes());
+            }
+        }
+
+        @Test
+        @DisplayName("a malformed upload id is simply absent")
+        void malformedUploadIdIsAbsent() {
+            dir = tempDir.resolve("malformed");
+            try (RocksDbMetadataStore store = open(false)) {
+                assertEquals(Optional.empty(), store.getUpload("../../etc"));
+                assertEquals(Optional.empty(), store.parts("ABCDEF"));
+                assertThrows(UploadNotFoundException.class,
+                        () -> store.completeUpload("nope", parts -> { throw new AssertionError(); }));
             }
         }
 

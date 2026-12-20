@@ -1,5 +1,6 @@
 package com.deepstorage.chunk.metadata;
 
+import com.deepstorage.common.api.MultipartUpload;
 import com.deepstorage.common.api.ObjectMetadata;
 import com.deepstorage.common.api.ObjectSummary;
 import org.rocksdb.ColumnFamilyDescriptor;
@@ -27,6 +28,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Persistent {@link MetadataStore} backed by an embedded RocksDB instance.
@@ -35,8 +38,15 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * <ul>
  *   <li>{@code objects}: UTF-8 key &rarr; {@link MetadataCodec} object record</li>
  *   <li>{@code chunk_refs}: raw 32-byte chunk hash &rarr; big-endian {@code i64} count of
- *       <em>committed</em> occurrences</li>
+ *       <em>committed</em> occurrences, across objects and stored parts alike</li>
+ *   <li>{@code uploads}: raw 16-byte upload id &rarr; {@link MetadataCodec} upload record</li>
+ *   <li>{@code parts}: raw 16-byte upload id + big-endian {@code i32} part number &rarr;
+ *       {@link MetadataCodec} part record. Fixed-width keys, so an upload's parts are one
+ *       contiguous, number-ordered range</li>
  * </ul>
+ *
+ * <p>Column families are created when missing, so a store from before multipart uploads opens
+ * unchanged and simply gains the two empty ones.
  *
  * <h2>Pins are not persisted</h2>
  * The in-flight half of each count &mdash; pins from uploads not yet committed and downloads
@@ -93,6 +103,11 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
 
     private static final byte[] CF_OBJECTS = "objects".getBytes(StandardCharsets.UTF_8);
     private static final byte[] CF_CHUNK_REFS = "chunk_refs".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] CF_UPLOADS = "uploads".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] CF_PARTS = "parts".getBytes(StandardCharsets.UTF_8);
+
+    /** An upload id is 128 random bits, as 32 lowercase hex characters. */
+    private static final int UPLOAD_ID_HEX_LENGTH = 32;
 
     /** SHA-256 in hex. */
     private static final int HASH_HEX_LENGTH = 64;
@@ -108,6 +123,8 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
     private final ColumnFamilyHandle defaultCf;
     private final ColumnFamilyHandle objectsCf;
     private final ColumnFamilyHandle chunkRefsCf;
+    private final ColumnFamilyHandle uploadsCf;
+    private final ColumnFamilyHandle partsCf;
     private final DBOptions dbOptions;
     private final ColumnFamilyOptions cfOptions;
     private final WriteOptions writeOptions;
@@ -130,7 +147,9 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
         List<ColumnFamilyDescriptor> descriptors = List.of(
                 new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, cfOptions),
                 new ColumnFamilyDescriptor(CF_OBJECTS, cfOptions),
-                new ColumnFamilyDescriptor(CF_CHUNK_REFS, cfOptions));
+                new ColumnFamilyDescriptor(CF_CHUNK_REFS, cfOptions),
+                new ColumnFamilyDescriptor(CF_UPLOADS, cfOptions),
+                new ColumnFamilyDescriptor(CF_PARTS, cfOptions));
         List<ColumnFamilyHandle> handles = new ArrayList<>(descriptors.size());
 
         try {
@@ -145,10 +164,13 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
         this.defaultCf = handles.get(0);
         this.objectsCf = handles.get(1);
         this.chunkRefsCf = handles.get(2);
+        this.uploadsCf = handles.get(3);
+        this.partsCf = handles.get(4);
         this.writeOptions = new WriteOptions().setSync(syncWrites);
 
-        log.info("Metadata store opened at {} ({} objects, {} tracked chunks, sync-writes={})",
-                directory.toAbsolutePath(), countEntries(objectsCf), countEntries(chunkRefsCf), syncWrites);
+        log.info("Metadata store opened at {} ({} objects, {} tracked chunks, {} uploads in progress, sync-writes={})",
+                directory.toAbsolutePath(), countEntries(objectsCf), countEntries(chunkRefsCf),
+                countEntries(uploadsCf), syncWrites);
     }
 
     // --- reads --------------------------------------------------------------------------------
@@ -408,7 +430,192 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
         return orphaned;
     }
 
+    // --- multipart uploads --------------------------------------------------------------------
+
+    @Override
+    public void createUpload(MultipartUpload upload) {
+        byte[] key = uploadKey(upload.uploadId());
+        lock.writeLock().lock();
+        try {
+            if (db.get(uploadsCf, key) != null) {
+                throw new IllegalStateException("upload " + upload.uploadId() + " already exists");
+            }
+            db.put(uploadsCf, writeOptions, key, MetadataCodec.encodeUpload(upload));
+        } catch (RocksDBException e) {
+            throw new MetadataStoreException("Creating upload " + upload.uploadId() + " failed", e);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public Optional<MultipartUpload> getUpload(String uploadId) {
+        lock.readLock().lock();
+        try {
+            return readUpload(uploadId);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public List<MultipartUpload> uploadsAfter(String afterUploadId, int limit) {
+        java.util.HexFormat hex = java.util.HexFormat.of();
+        return page(uploadsCf, afterUploadId == null ? null : uploadKey(afterUploadId), limit,
+                (key, value) -> MetadataCodec.decodeUpload(hex.formatHex(key), value));
+    }
+
+    @Override
+    public Optional<List<PartMetadata>> parts(String uploadId) {
+        lock.readLock().lock();
+        try {
+            if (readUpload(uploadId).isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(readParts(uploadId));
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public List<String> commitPart(PartMetadata part) {
+        List<String> incoming = part.chunkHashes();
+        lock.writeLock().lock();
+        try {
+            MultipartUpload upload = readUpload(part.uploadId())
+                    .orElseThrow(() -> new UploadNotFoundException(part.uploadId()));   // before the pins
+            pins.unpinAll(incoming);
+            boolean written = false;
+            try (WriteBatch batch = new WriteBatch()) {
+                byte[] partKey = partKey(part.uploadId(), part.partNumber());
+                byte[] previous = db.get(partsCf, partKey);
+                List<String> outgoing = previous == null ? List.of()
+                        : MetadataCodec.decodePart(part.uploadId(), part.partNumber(), previous).chunkHashes();
+                Map<String, Long> counts = currentCounts(incoming, outgoing);
+
+                batch.put(partsCf, partKey, MetadataCodec.encodePart(part));
+                batch.put(uploadsCf, uploadKey(upload.uploadId()),
+                        MetadataCodec.encodeUpload(upload.touchedAt(part.createdAt())));
+                for (String hash : incoming) {
+                    long next = counts.merge(hash, 1L, Long::sum);
+                    batch.put(chunkRefsCf, hashKey(hash), MetadataCodec.encodeRefCount(next));
+                }
+                List<String> orphaned = releaseInto(batch, counts, outgoing);
+                write(batch);
+                written = true;
+                return orphaned;
+            } catch (RocksDBException e) {
+                throw new MetadataStoreException("Committing part " + part.partNumber() + " of upload "
+                        + part.uploadId() + " failed", e);
+            } finally {
+                if (!written) {
+                    pins.pinAll(incoming);   // the caller still holds them and will unwind
+                }
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public CompleteResult completeUpload(String uploadId, Function<List<PartMetadata>, ObjectMetadata> assemble) {
+        lock.writeLock().lock();
+        try (WriteBatch batch = new WriteBatch()) {
+            MultipartUpload upload = readUpload(uploadId).orElseThrow(() -> new UploadNotFoundException(uploadId));
+            List<PartMetadata> stored = readParts(uploadId);
+            ObjectMetadata object = assemble.apply(stored);
+            if (!object.key().equals(upload.key())) {
+                throw new IllegalStateException("upload " + uploadId + " is for " + upload.key()
+                        + ", not " + object.key());
+            }
+            PartMetadata.requireDrawnFrom(object.chunkHashes(), stored);
+
+            List<String> partChunks = stored.stream().flatMap(p -> p.chunkHashes().stream()).toList();
+            List<String> outgoing = readObject(object.key()).map(ObjectMetadata::chunkHashes).orElseGet(List::of);
+            Map<String, Long> counts = currentCounts(object.chunkHashes(), partChunks, outgoing);
+
+            batch.put(objectsCf, MetadataCodec.encodeKey(object.key()), MetadataCodec.encodeObject(object));
+            // The object's references first, so chunks it takes from the parts go n -> n+1 -> n
+            // and are never reported as orphans.
+            for (String hash : object.chunkHashes()) {
+                long next = counts.merge(hash, 1L, Long::sum);
+                batch.put(chunkRefsCf, hashKey(hash), MetadataCodec.encodeRefCount(next));
+            }
+            List<String> orphaned = new ArrayList<>(releaseInto(batch, counts, partChunks));
+            orphaned.addAll(releaseInto(batch, counts, outgoing));
+            deleteUploadInto(batch, uploadId, stored);
+            write(batch);
+            return new CompleteResult(object, orphaned);
+        } catch (RocksDBException e) {
+            throw new MetadataStoreException("Completing upload " + uploadId + " failed", e);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public Optional<List<String>> abortUpload(String uploadId, Predicate<MultipartUpload> onlyIf) {
+        lock.writeLock().lock();
+        try (WriteBatch batch = new WriteBatch()) {
+            Optional<MultipartUpload> upload = readUpload(uploadId);
+            if (upload.isEmpty() || !onlyIf.test(upload.get())) {
+                return Optional.empty();
+            }
+            List<PartMetadata> stored = readParts(uploadId);
+            List<String> partChunks = stored.stream().flatMap(p -> p.chunkHashes().stream()).toList();
+            List<String> orphaned = releaseInto(batch, currentCounts(partChunks), partChunks);
+            deleteUploadInto(batch, uploadId, stored);
+            write(batch);
+            return Optional.of(orphaned);
+        } catch (RocksDBException e) {
+            throw new MetadataStoreException("Aborting upload " + uploadId + " failed", e);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private void deleteUploadInto(WriteBatch batch, String uploadId, List<PartMetadata> stored)
+            throws RocksDBException {
+        batch.delete(uploadsCf, uploadKey(uploadId));
+        for (PartMetadata part : stored) {
+            batch.delete(partsCf, partKey(uploadId, part.partNumber()));
+        }
+    }
+
     // --- storage primitives -------------------------------------------------------------------
+
+    private Optional<MultipartUpload> readUpload(String uploadId) {
+        if (!isUploadId(uploadId)) {
+            return Optional.empty();   // could never have been created
+        }
+        try {
+            byte[] value = db.get(uploadsCf, uploadKey(uploadId));
+            return value == null ? Optional.empty() : Optional.of(MetadataCodec.decodeUpload(uploadId, value));
+        } catch (RocksDBException e) {
+            throw new MetadataStoreException("Reading upload " + uploadId + " failed", e);
+        }
+    }
+
+    /** The upload's parts in part-number order: its keys are one contiguous range. */
+    private List<PartMetadata> readParts(String uploadId) {
+        byte[] prefix = uploadKey(uploadId);
+        List<PartMetadata> parts = new ArrayList<>();
+        try (Slice upperBound = successorSlice(prefix);
+             ReadOptions options = upperBound == null ? new ReadOptions()   // an all-0xFF id
+                     : new ReadOptions().setIterateUpperBound(upperBound);
+             RocksIterator it = db.newIterator(partsCf, options)) {
+            for (it.seek(prefix); it.isValid() && startsWith(it.key(), prefix); it.next()) {
+                byte[] key = it.key();
+                int partNumber = java.nio.ByteBuffer.wrap(key, prefix.length, Integer.BYTES).getInt();
+                parts.add(MetadataCodec.decodePart(uploadId, partNumber, it.value()));
+            }
+            it.status();
+            return parts;
+        } catch (RocksDBException e) {
+            throw new MetadataStoreException("Reading the parts of upload " + uploadId + " failed", e);
+        }
+    }
 
     private Optional<ObjectMetadata> readObject(String key) {
         try {
@@ -460,6 +667,25 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("A chunk hash must be lowercase hex, got: " + hash, e);
         }
+    }
+
+    private static boolean isUploadId(String uploadId) {
+        return uploadId != null && uploadId.length() == UPLOAD_ID_HEX_LENGTH
+                && uploadId.chars().allMatch(c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    }
+
+    private static byte[] uploadKey(String uploadId) {
+        if (!isUploadId(uploadId)) {
+            throw new IllegalArgumentException(
+                    "An upload id must be " + UPLOAD_ID_HEX_LENGTH + " lowercase hex characters, got: " + uploadId);
+        }
+        return java.util.HexFormat.of().parseHex(uploadId);
+    }
+
+    /** Big-endian part number after the id, so bytewise order is numeric order for 1..10,000. */
+    private static byte[] partKey(String uploadId, int partNumber) {
+        return java.nio.ByteBuffer.allocate(UPLOAD_ID_HEX_LENGTH / 2 + Integer.BYTES)
+                .put(uploadKey(uploadId)).putInt(partNumber).array();
     }
 
     private static boolean startsWith(byte[] key, byte[] prefix) {
@@ -560,6 +786,8 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
         try {
             objectsCf.close();
             chunkRefsCf.close();
+            uploadsCf.close();
+            partsCf.close();
             defaultCf.close();
             db.close();
             writeOptions.close();

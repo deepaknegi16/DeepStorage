@@ -89,6 +89,36 @@ check "the remaining object is intact" "$(digest "$W/out2.bin")" "$(digest "$W/i
 curl -sS -o /dev/null -X DELETE "$EDGE/objects/copies/same.bin"
 check "deleting the last sharer reclaims every blob" "$(blobs)" 0
 
+section "a multipart upload survives a restart"
+# The point of multipart: a part acknowledged before chunk-service restarts is still there after,
+# so the client resumes instead of starting again.
+dd if=/dev/urandom of="$W/mp1.bin" bs=1m count=5 status=none
+dd if=/dev/urandom of="$W/mp2.bin" bs=1m count=3 status=none
+uid=$(curl -sS -X POST "$EDGE/objects/resumed.bin?uploads" | python3 -c 'import sys,json;print(json.load(sys.stdin)["uploadId"])')
+mp_part() { curl -sS -X PUT -T "$2" -H 'Content-Type: application/octet-stream' -H 'Expect:' \
+              -o /dev/null -w '%{http_code}' "$EDGE/objects/resumed.bin?uploadId=$uid&partNumber=$1"; }
+check "part 1 is stored before the restart" "$(mp_part 1 "$W/mp1.bin")" 200
+check "its blobs are on disk"               "$(blobs)" 2
+stop_chunk
+: > "$LOG"
+start_chunk || { echo "chunk-service failed to restart"; exit 1; }
+check "the reopened store reports the upload in progress" \
+      "$(grep -c 'Metadata store opened.*1 uploads in progress' "$LOG")" 1
+check "a sweep after the restart keeps the part's blobs" \
+      "$(curl -sS -X POST "http://localhost:$PORT/internal/maintenance/sweep" | python3 -c 'import sys,json;print(json.load(sys.stdin)["blobsReclaimed"])')" 0
+check "listing parts shows part 1 survived" \
+      "$(curl -sS "$EDGE/objects/resumed.bin?uploadId=$uid" | python3 -c 'import sys,json;print([p["partNumber"] for p in json.load(sys.stdin)["parts"]])')" "[1]"
+check "part 2 is stored after it"           "$(mp_part 2 "$W/mp2.bin")" 200
+done_code=$(curl -sS -X POST -H 'Content-Type: application/json' -o /dev/null -w '%{http_code}' \
+  --data-binary "{\"parts\":[{\"partNumber\":1,\"etag\":\"$(digest "$W/mp1.bin")\"},{\"partNumber\":2,\"etag\":\"$(digest "$W/mp2.bin")\"}]}" \
+  "$EDGE/objects/resumed.bin?uploadId=$uid")
+check "the upload completes"                "$done_code" 201
+cat "$W/mp1.bin" "$W/mp2.bin" > "$W/mp.bin"
+curl -sS -o "$W/mp.out" "$EDGE/objects/resumed.bin"
+check "the object is both parts, byte-identical" "$(digest "$W/mp.out")" "$(digest "$W/mp.bin")"
+curl -sS -o /dev/null -X DELETE "$EDGE/objects/resumed.bin"
+check "deleting it reclaims every blob"     "$(blobs)" 0
+
 section "a crash mid-upload leaves nothing the sweep cannot reclaim"
 # The case the orphan sweep exists for: chunk-service is killed outright while an upload is
 # writing blobs, so they land on disk and nothing ever commits or releases them.

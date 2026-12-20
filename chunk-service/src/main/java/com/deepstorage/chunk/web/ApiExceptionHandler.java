@@ -1,5 +1,7 @@
 package com.deepstorage.chunk.web;
 
+import com.deepstorage.chunk.metadata.UploadNotFoundException;
+import com.deepstorage.chunk.service.InvalidPartException;
 import com.deepstorage.common.api.ObjectKeys.InvalidObjectKeyException;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
@@ -22,6 +24,24 @@ class ApiExceptionHandler {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
         problem.setTitle("Object not found");
         problem.setProperty("key", e.key());
+        return problem;
+    }
+
+    @ExceptionHandler(UploadNotFoundException.class)
+    ProblemDetail handleUploadNotFound(UploadNotFoundException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
+        problem.setTitle("Upload not found");
+        problem.setProperty("uploadId", e.uploadId());
+        return problem;
+    }
+
+    @ExceptionHandler(InvalidPartException.class)
+    ProblemDetail handleInvalidPart(InvalidPartException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, e.getMessage());
+        problem.setTitle("Invalid part");
+        if (e.partNumber() > 0) {
+            problem.setProperty("partNumber", e.partNumber());
+        }
         return problem;
     }
 

@@ -1,5 +1,6 @@
 package com.deepstorage.chunk.metadata;
 
+import com.deepstorage.common.api.MultipartUpload;
 import com.deepstorage.common.api.ObjectMetadata;
 import com.deepstorage.common.api.ObjectSummary;
 
@@ -10,6 +11,8 @@ import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * In-memory {@link MetadataStore}. Metadata does not survive a restart; the blobs on disk do,
@@ -41,6 +44,9 @@ public final class InMemoryMetadataStore implements MetadataStore {
     /** Committed occurrences only. Invariant: every value is >= 1; zeros are removed. */
     private final NavigableMap<String, Integer> chunkRefs = new TreeMap<>();
     private final PinTable pins = new PinTable();
+    private final NavigableMap<String, MultipartUpload> uploads = new TreeMap<>();
+    /** Per upload id, its parts by number. An upload with no parts has no entry. */
+    private final Map<String, NavigableMap<Integer, PartMetadata>> parts = new java.util.HashMap<>();
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
     @Override
@@ -189,6 +195,138 @@ public final class InMemoryMetadataStore implements MetadataStore {
         } finally {
             lock.writeLock().unlock();
         }
+    }
+
+    // --- multipart uploads --------------------------------------------------------------------
+
+    @Override
+    public void createUpload(MultipartUpload upload) {
+        lock.writeLock().lock();
+        try {
+            if (uploads.putIfAbsent(upload.uploadId(), upload) != null) {
+                throw new IllegalStateException("upload " + upload.uploadId() + " already exists");
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public Optional<MultipartUpload> getUpload(String uploadId) {
+        lock.readLock().lock();
+        try {
+            return Optional.ofNullable(uploads.get(uploadId));
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public List<MultipartUpload> uploadsAfter(String afterUploadId, int limit) {
+        lock.readLock().lock();
+        try {
+            NavigableMap<String, MultipartUpload> tail =
+                    afterUploadId == null ? uploads : uploads.tailMap(afterUploadId, false);
+            return tail.values().stream().limit(Math.max(0, limit)).toList();
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public Optional<List<PartMetadata>> parts(String uploadId) {
+        lock.readLock().lock();
+        try {
+            if (!uploads.containsKey(uploadId)) {
+                return Optional.empty();
+            }
+            return Optional.of(partsOf(uploadId));
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public List<String> commitPart(PartMetadata part) {
+        lock.writeLock().lock();
+        try {
+            MultipartUpload upload = uploads.get(part.uploadId());
+            if (upload == null) {
+                throw new UploadNotFoundException(part.uploadId());   // before touching the pins
+            }
+            pins.unpinAll(part.chunkHashes());
+            for (String hash : part.chunkHashes()) {
+                chunkRefs.merge(hash, 1, Integer::sum);
+            }
+            uploads.put(upload.uploadId(), upload.touchedAt(part.createdAt()));
+            PartMetadata previous = parts.computeIfAbsent(part.uploadId(), id -> new TreeMap<>())
+                    .put(part.partNumber(), part);
+            return previous == null ? List.of() : releaseLocked(previous.chunkHashes());
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public CompleteResult completeUpload(String uploadId, Function<List<PartMetadata>, ObjectMetadata> assemble) {
+        lock.writeLock().lock();
+        try {
+            MultipartUpload upload = uploads.get(uploadId);
+            if (upload == null) {
+                throw new UploadNotFoundException(uploadId);
+            }
+            List<PartMetadata> stored = partsOf(uploadId);
+            ObjectMetadata object = assemble.apply(stored);
+            if (!object.key().equals(upload.key())) {
+                throw new IllegalStateException("upload " + uploadId + " is for " + upload.key()
+                        + ", not " + object.key());
+            }
+            PartMetadata.requireDrawnFrom(object.chunkHashes(), stored);
+
+            // The object's references first, so chunks it takes from the parts go n -> n+1 -> n
+            // and are never reported as orphans.
+            for (String hash : object.chunkHashes()) {
+                chunkRefs.merge(hash, 1, Integer::sum);
+            }
+            List<String> orphaned = new ArrayList<>();
+            for (PartMetadata part : stored) {
+                orphaned.addAll(releaseLocked(part.chunkHashes()));
+            }
+            ObjectMetadata previous = objects.put(object.key(), object);
+            if (previous != null) {
+                orphaned.addAll(releaseLocked(previous.chunkHashes()));
+            }
+            uploads.remove(uploadId);
+            parts.remove(uploadId);
+            return new CompleteResult(object, orphaned);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public Optional<List<String>> abortUpload(String uploadId, Predicate<MultipartUpload> onlyIf) {
+        lock.writeLock().lock();
+        try {
+            MultipartUpload upload = uploads.get(uploadId);
+            if (upload == null || !onlyIf.test(upload)) {
+                return Optional.empty();
+            }
+            List<String> orphaned = new ArrayList<>();
+            for (PartMetadata part : partsOf(uploadId)) {
+                orphaned.addAll(releaseLocked(part.chunkHashes()));
+            }
+            uploads.remove(uploadId);
+            parts.remove(uploadId);
+            return Optional.of(orphaned);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private List<PartMetadata> partsOf(String uploadId) {
+        NavigableMap<Integer, PartMetadata> byNumber = parts.get(uploadId);
+        return byNumber == null ? List.of() : List.copyOf(byNumber.values());
     }
 
     /** Drops committed references; a hash is orphaned only if no pin holds it either. */

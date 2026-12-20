@@ -133,6 +133,58 @@ check "Tomcat rejects a percent-encoded slash"   "$(code -X PUT --data-binary x 
 check "a dot segment is normalised, not stored"  "$(code -X PUT --data-binary x -H 'Content-Type: application/octet-stream' "$EDGE/objects/dots/a/../b")" 201
 check "the normalised key is what landed"        "$(curl -sS "$EDGE/objects?prefix=dots/&limit=10" | grep -c '"key":"dots/b"')" 1
 
+section "multipart upload"
+# in.bin (10 MiB + 1 byte) sent as three parts, out of order: 5 MiB, 5 MiB, 1 byte.
+jf() { python3 -c "import sys,json;r=json.load(sys.stdin);print(r$1)"; }
+dd if="$W/in.bin" of="$W/p1.bin" bs=1048576 count=5 status=none
+dd if="$W/in.bin" of="$W/p2.bin" bs=1048576 skip=5 count=5 status=none
+dd if="$W/in.bin" of="$W/p3.bin" bs=1048576 skip=10 status=none
+mp_before=$(blobs)
+part() {  # part <key> <uploadId> <number> <file> -> status; headers in $W/part<number>.h
+  curl -sS -X PUT -T "$4" -H 'Content-Type: application/octet-stream' -H 'Expect:' \
+       -D "$W/part$3.h" -o "$W/part$3.json" -w '%{http_code}' "$EDGE/objects/$1?uploadId=$2&partNumber=$3"
+}
+curl -sS -X POST -H 'Content-Type: video/mp4' -o "$W/init.json" -w '%{http_code}' \
+     "$EDGE/objects/media/movie.mp4?uploads" > "$W/init.code"
+check "POST ?uploads starts an upload"            "$(cat "$W/init.code")" 201
+uid=$(jf "['uploadId']" < "$W/init.json")
+check "the upload id is 32 hex characters"         "$(printf '%s' "$uid" | grep -cE '^[0-9a-f]{32}$')" 1
+check "part 2 uploads first"                      "$(part media/movie.mp4 "$uid" 2 "$W/p2.bin")" 200
+check "then part 3"                               "$(part media/movie.mp4 "$uid" 3 "$W/p3.bin")" 200
+check "then part 1"                               "$(part media/movie.mp4 "$uid" 1 "$W/p1.bin")" 200
+check "a part's ETag is its SHA-256"              "$(hdr "$W/part1.h" etag | tr -d '"')" "sha256:$(digest "$W/p1.bin")"
+check "a part PUT without partNumber is refused"  "$(code -X PUT --data-binary x -H 'Content-Type: application/octet-stream' "$EDGE/objects/media/movie.mp4?uploadId=$uid")" 400
+check "listing parts shows 1,2,3 in order" \
+      "$(curl -sS "$EDGE/objects/media/movie.mp4?uploadId=$uid" | jf "['parts']" | python3 -c 'import sys,ast;print([p["partNumber"] for p in ast.literal_eval(sys.stdin.read())])')" "[1, 2, 3]"
+check "the upload is not found under another key" "$(code "$EDGE/objects/media/other.mp4?uploadId=$uid")" 404
+parts_json() { printf '{"parts":[{"partNumber":1,"etag":"%s"},{"partNumber":2,"etag":"%s"},{"partNumber":3,"etag":"%s"}]}' "$1" "$2" "$3"; }
+check "a stale part ETag fails the completion"    "$(code -X POST -H 'Content-Type: application/json' --data-binary "$(parts_json 00 "$(digest "$W/p2.bin")" "$(digest "$W/p3.bin")")" "$EDGE/objects/media/movie.mp4?uploadId=$uid")" 400
+composite=$(for f in p1 p2 p3; do digest "$W/$f.bin" | xxd -r -p; done | shasum -a 256 | awk '{print $1}')
+curl -sS -X POST -H 'Content-Type: application/json' -D "$W/done.h" -o "$W/done.json" \
+     --data-binary "$(parts_json "$(hdr "$W/part1.h" etag | tr -d '"')" "$(digest "$W/p2.bin")" "$(digest "$W/p3.bin")")" \
+     "$EDGE/objects/media/movie.mp4?uploadId=$uid"
+check "completion is 201"                         "$(status "$W/done.h")" 201
+check "its ETag digests the parts, with a -3"     "$(hdr "$W/done.h" etag | tr -d '"')" "sha256:$composite-3"
+curl -sS -D "$W/mp.h" -o "$W/mp.bin" "$EDGE/objects/media/movie.mp4"
+check "the object reads back byte-identical"      "$(digest "$W/mp.bin")" "$(digest "$W/in.bin")"
+check "with the content type given at the start"  "$(hdr "$W/mp.h" content-type)" video/mp4
+check "and the same ETag on GET"                  "$(hdr "$W/mp.h" etag | tr -d '"')" "sha256:$composite-3"
+dd if="$W/in.bin" bs=1024 skip=5119 count=2 status=none > "$W/mp-expect.bin"
+curl -sS -r 5241856-5243903 -o "$W/mp-range.bin" "$EDGE/objects/media/movie.mp4"
+check "a range across the part 1/2 boundary matches" "$(digest "$W/mp-range.bin")" "$(digest "$W/mp-expect.bin")"
+check "the completed upload is gone"              "$(code "$EDGE/objects/media/movie.mp4?uploadId=$uid")" 404
+curl -sS -X POST -o "$W/init2.json" "$EDGE/objects/media/abandoned.bin?uploads"
+uid2=$(jf "['uploadId']" < "$W/init2.json")
+dd if=/dev/urandom of="$W/junk.bin" bs=1m count=6 status=none
+before_abort=$(blobs)
+part media/abandoned.bin "$uid2" 1 "$W/junk.bin" > /dev/null
+[ "$have_root" = 1 ] && check "an uploaded part's blobs are on disk" "$(( $(blobs) - before_abort ))" 2
+check "DELETE ?uploadId aborts the upload"        "$(code -X DELETE "$EDGE/objects/media/abandoned.bin?uploadId=$uid2")" 204
+checkblobs "and reclaims its part's blobs"        "$before_abort"
+check "aborting never creates or deletes an object" "$(code "$EDGE/objects/media/abandoned.bin")" 404
+check "DELETE the multipart object"               "$(code -X DELETE "$EDGE/objects/media/movie.mp4")" 204
+checkblobs "which reclaims exactly what it added" "$mp_before"
+
 section "a corrupt chunk fails the download and is repaired by re-upload"
 if [ "$have_root" = 1 ]; then
   # The second 4 MiB chunk of in.bin, flipped by one byte in place: same length, so only a

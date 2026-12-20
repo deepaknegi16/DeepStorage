@@ -101,6 +101,25 @@ class OrphanSweeperTest {
     }
 
     @Test
+    @DisplayName("keeps the blobs of a multipart upload's parts, even with no object in the store")
+    void keepsMultipartParts() throws Exception {
+        MultipartUploadService uploads = new MultipartUploadService(service, metadata,
+                Clock.fixed(NOW, ZoneOffset.UTC),
+                new com.deepstorage.chunk.config.MultipartProperties(null, null, null));
+        var upload = uploads.initiate("big.bin", null);
+        uploads.uploadPart("big.bin", upload.uploadId(), 1, new ByteArrayInputStream(random(2 * CHUNK, 1)));
+        String stranded = strandBlob(random(CHUNK, 2));
+
+        SweepReport report = sweeper.sweep();
+
+        assertEquals(SweepReport.Status.COMPLETED, report.status(),
+                "an upload in progress is metadata; the store does not look missing");
+        assertEquals(1, report.blobsReclaimed());
+        assertEquals(2, report.blobsKept(), "a part's blobs are committed references");
+        assertFalse(blobs.exists(stranded));
+    }
+
+    @Test
     @DisplayName("keeps a blob pinned by an upload that has not committed yet")
     void keepsPinnedBlob() throws Exception {
         put("live.bin", random(CHUNK, 1));

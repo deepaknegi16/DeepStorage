@@ -1,10 +1,13 @@
 package com.deepstorage.chunk.metadata;
 
+import com.deepstorage.common.api.MultipartUpload;
 import com.deepstorage.common.api.ObjectMetadata;
 import com.deepstorage.common.api.ObjectSummary;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * The metadata key-value store: object metadata plus chunk reference counts.
@@ -51,6 +54,14 @@ import java.util.Optional;
  * Mutating methods return the hashes that reached zero and leave unlinking to the caller. That
  * keeps this store a pure data structure with no knowledge of the blob store, and keeps file
  * I/O out of the critical section.
+ *
+ * <h2>Multipart uploads</h2>
+ * An upload's parts hold <em>committed</em> references, not pins, because a part must outlive
+ * the request that stored it and the process too. So the committed term above is really
+ * "occurrences across all committed objects' <em>and stored parts'</em> chunk lists".
+ * {@link #commitPart} converts a part's pins the way {@link #commit} does an object's;
+ * {@link #completeUpload} moves the parts' references to the assembled object in one atomic
+ * write; {@link #abortUpload} drops them.
  */
 public interface MetadataStore {
 
@@ -87,7 +98,7 @@ public interface MetadataStore {
     ListPage list(String prefix, int limit);
 
     /**
-     * Whether a committed object references {@code hash}; pins do not count. A committed hash's
+     * Whether a committed object or stored part references {@code hash}; pins do not count. A committed hash's
      * blob must exist, so this is what an integrity check asks, where {@link #isReferenced} is
      * what deletion asks.
      */
@@ -150,4 +161,68 @@ public interface MetadataStore {
 
     /** @return empty if the key does not exist */
     Optional<DeleteResult> delete(String key);
+
+    // --- multipart uploads --------------------------------------------------------------------
+
+    /** @param orphans hashes that reached zero references and can now be unlinked */
+    record CompleteResult(ObjectMetadata object, List<String> orphans) {
+        public CompleteResult {
+            orphans = List.copyOf(orphans);
+        }
+    }
+
+    /**
+     * Records a new, empty upload, durably.
+     *
+     * @throws IllegalStateException if an upload with this id already exists; nothing changes
+     */
+    void createUpload(MultipartUpload upload);
+
+    Optional<MultipartUpload> getUpload(String uploadId);
+
+    /** One page of uploads in progress, in upload-id order, strictly after {@code afterUploadId}. */
+    List<MultipartUpload> uploadsAfter(String afterUploadId, int limit);
+
+    /** @return the upload's stored parts in part-number order; empty if there is no such upload */
+    Optional<List<PartMetadata>> parts(String uploadId);
+
+    /**
+     * Stores {@code part} under its upload, replacing any part with the same number, and moves the
+     * upload's {@code updatedAt} to the part's {@code createdAt}.
+     *
+     * <p>Like {@link #commit}, the caller's pins (one per occurrence) become committed references
+     * atomically with the write.
+     *
+     * @return hashes orphaned by the replaced part
+     * @throws UploadNotFoundException if the upload does not exist (it may have been completed or
+     *                                 aborted while the part streamed in); nothing changes and the
+     *                                 caller still holds its pins
+     * @throws IllegalStateException   if the caller does not hold a pin for every occurrence
+     */
+    List<String> commitPart(PartMetadata part);
+
+    /**
+     * Turns the upload into an object, atomically: installs the object, moves the references of
+     * the parts it uses to it, releases parts it does not use and the version of the key it
+     * replaces, and forgets the upload.
+     *
+     * <p>{@code assemble} is given the stored parts in part-number order and returns the object to
+     * install. It runs under the store's lock, so the parts cannot change between being chosen
+     * and being committed; it must therefore be quick and must not call back into this store. If
+     * it throws, nothing changes and the exception propagates.
+     *
+     * @throws UploadNotFoundException if the upload does not exist
+     * @throws IllegalStateException   if the object's key is not the upload's, or it references a
+     *                                 chunk more often than the parts hold it
+     */
+    CompleteResult completeUpload(String uploadId, Function<List<PartMetadata>, ObjectMetadata> assemble);
+
+    /**
+     * Forgets the upload and releases every part's references, if the upload exists and
+     * {@code onlyIf} accepts it. The test is made under the store's lock, so an expiry can ask
+     * "still idle?" without racing a part that is being stored.
+     *
+     * @return the orphaned hashes; empty if there was no such upload or {@code onlyIf} refused
+     */
+    Optional<List<String>> abortUpload(String uploadId, Predicate<MultipartUpload> onlyIf);
 }

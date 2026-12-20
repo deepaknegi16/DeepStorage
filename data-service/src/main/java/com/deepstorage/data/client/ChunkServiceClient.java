@@ -1,8 +1,12 @@
 package com.deepstorage.data.client;
 
+import com.deepstorage.common.api.CompleteMultipartUploadRequest;
 import com.deepstorage.common.api.InternalHeaders;
 import com.deepstorage.common.api.ListObjectsResponse;
+import com.deepstorage.common.api.ListPartsResponse;
+import com.deepstorage.common.api.MultipartUpload;
 import com.deepstorage.common.api.ObjectMetadata;
+import com.deepstorage.common.api.UploadedPart;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -23,6 +27,7 @@ import java.util.List;
 public class ChunkServiceClient {
 
     private static final String OBJECTS = "/internal/objects";
+    private static final String UPLOADS = "/internal/uploads";
 
     /**
      * Headers worth carrying from the storage response to the caller. Deliberately excludes the
@@ -46,8 +51,19 @@ public class ChunkServiceClient {
      *                      encoding and the length is unknown
      */
     public ObjectMetadata upload(String key, String contentType, long contentLength, InputStream body) {
+        return streamUp(OBJECTS, key, contentType, contentLength, body, ObjectMetadata.class);
+    }
+
+    /**
+     * PUTs {@code body} to {@code path}, streaming.
+     *
+     * @param contentType   the object's content type, carried in its own header, or null
+     * @param contentLength the container-reported length, or -1 for a chunked request
+     */
+    private <T> T streamUp(String path, String key, String contentType, long contentLength, InputStream body,
+                           Class<T> answer) {
         return client.put()
-                .uri(builder -> builder.path(OBJECTS).queryParam("key", key).build())
+                .uri(builder -> builder.path(path).queryParam("key", key).build())
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
                 .headers(headers -> {
                     if (contentType != null && !contentType.isBlank()) {
@@ -65,7 +81,59 @@ public class ChunkServiceClient {
                 // message converter in the way, so bytes flow client -> here -> storage without
                 // ever being collected into an array.
                 .body(out -> body.transferTo(out))
+                .exchange((request, response) -> requireSuccess(response).bodyTo(answer), false);
+    }
+
+    // --- multipart uploads --------------------------------------------------------------------
+    // The upload id is 32 hex characters when valid; anything else is passed along for storage to
+    // reject as not found. It is percent-encoded as a path segment either way, so it cannot reach
+    // a different route.
+
+    public MultipartUpload initiateUpload(String key, String contentType) {
+        return client.post()
+                .uri(builder -> builder.path(UPLOADS).queryParam("key", key).build())
+                .headers(headers -> {
+                    if (contentType != null && !contentType.isBlank()) {
+                        headers.set(InternalHeaders.OBJECT_CONTENT_TYPE, contentType);
+                    }
+                })
+                .exchange((request, response) -> requireSuccess(response).bodyTo(MultipartUpload.class), false);
+    }
+
+    /** Streams one part; never buffers it. See {@link #upload} for {@code contentLength}. */
+    public UploadedPart uploadPart(String key, String uploadId, int partNumber, long contentLength, InputStream body) {
+        return client.put()
+                .uri(builder -> builder.path(UPLOADS).pathSegment(uploadId, "parts", Integer.toString(partNumber))
+                        .queryParam("key", key).build())
+                .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .headers(headers -> {
+                    if (contentLength >= 0) {
+                        headers.setContentLength(contentLength);
+                    }
+                })
+                .body(out -> body.transferTo(out))
+                .exchange((request, response) -> requireSuccess(response).bodyTo(UploadedPart.class), false);
+    }
+
+    public ListPartsResponse listParts(String key, String uploadId) {
+        return client.get()
+                .uri(builder -> builder.path(UPLOADS).pathSegment(uploadId).queryParam("key", key).build())
+                .exchange((request, response) -> requireSuccess(response).bodyTo(ListPartsResponse.class), false);
+    }
+
+    public ObjectMetadata completeUpload(String key, String uploadId, CompleteMultipartUploadRequest parts) {
+        return client.post()
+                .uri(builder -> builder.path(UPLOADS).pathSegment(uploadId, "complete")
+                        .queryParam("key", key).build())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(parts)
                 .exchange((request, response) -> requireSuccess(response).bodyTo(ObjectMetadata.class), false);
+    }
+
+    public void abortUpload(String key, String uploadId) {
+        client.delete()
+                .uri(builder -> builder.path(UPLOADS).pathSegment(uploadId).queryParam("key", key).build())
+                .exchange((request, response) -> requireSuccess(response), false);
     }
 
     /**

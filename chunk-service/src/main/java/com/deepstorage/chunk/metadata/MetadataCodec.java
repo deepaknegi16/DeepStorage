@@ -1,5 +1,6 @@
 package com.deepstorage.chunk.metadata;
 
+import com.deepstorage.common.api.MultipartUpload;
 import com.deepstorage.common.api.ObjectMetadata;
 
 import java.io.ByteArrayInputStream;
@@ -41,9 +42,35 @@ import java.util.List;
  *   i32   chunk count
  *   32B   chunk hash, raw          x chunk count, in order
  *   32B   etag, raw
+ *   i32   part count               (version 2 only)
  * </pre>
  *
  * <p>The etag trails the chunk list so that decoding is a single forward pass with no seeking.
+ *
+ * <p>Version 2 adds the part count of an object assembled from a multipart upload. It is written
+ * only for such objects; every other object is still written as version 1, byte for byte as
+ * before, so a store that never completes a multipart upload stays readable by older builds.
+ *
+ * <h2>Upload record layout</h2>
+ * Keyed by the upload id, which is therefore not repeated in the value.
+ * <pre>
+ *   u8    version                  (currently 1)
+ *   utf   key
+ *   utf   contentType
+ *   i64   createdAt epoch seconds,  i32 nanos
+ *   i64   updatedAt epoch seconds,  i32 nanos
+ * </pre>
+ *
+ * <h2>Part record layout</h2>
+ * Keyed by upload id and part number, which are therefore not repeated in the value.
+ * <pre>
+ *   u8    version                  (currently 1)
+ *   i64   size
+ *   i64   createdAt epoch seconds,  i32 nanos
+ *   i32   chunk count
+ *   32B   chunk hash, raw          x chunk count, in order
+ *   32B   etag, raw
+ * </pre>
  *
  * <h2>Reference-count layout</h2>
  * A big-endian {@code i64}. Eight bytes rather than four because a count is the number of chunk
@@ -55,6 +82,12 @@ final class MetadataCodec {
 
     /** Bumping this is the only sanctioned way to change the layout above. */
     static final byte VERSION = 1;
+
+    /** The object layout with a trailing part count; see the class comment. */
+    static final byte VERSION_MULTIPART = 2;
+
+    static final byte UPLOAD_VERSION = 1;
+    static final byte PART_VERSION = 1;
 
     /** SHA-256, so every hash and etag is exactly this many raw bytes. */
     private static final int HASH_BYTES = 32;
@@ -75,7 +108,8 @@ final class MetadataCodec {
     static byte[] encodeObject(ObjectMetadata metadata) {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(64 + metadata.chunkHashes().size() * HASH_BYTES);
         try (DataOutputStream out = new DataOutputStream(bytes)) {
-            out.writeByte(VERSION);
+            boolean multipart = metadata.parts() > 0;
+            out.writeByte(multipart ? VERSION_MULTIPART : VERSION);
             out.writeUTF(metadata.key());
             out.writeLong(metadata.size());
             out.writeUTF(metadata.contentType());
@@ -86,6 +120,9 @@ final class MetadataCodec {
                 out.write(hashToBytes(hash));
             }
             out.write(hashToBytes(metadata.etag()));
+            if (multipart) {
+                out.writeInt(metadata.parts());
+            }
         } catch (IOException e) {
             throw new UncheckedIOException("Encoding metadata for " + metadata.key() + " failed", e);
         }
@@ -95,12 +132,12 @@ final class MetadataCodec {
     static ObjectMetadata decodeObject(byte[] value) {
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(value))) {
             byte version = in.readByte();
-            if (version != VERSION) {
+            if (version != VERSION && version != VERSION_MULTIPART) {
                 // Refuse rather than guess. A store written by a newer build is not something
                 // this one can interpret, and a partial read would surface later as a corrupt
                 // chunk list pointing at blobs that do not exist.
-                throw new IllegalStateException(
-                        "Unsupported metadata record version " + version + "; this build writes " + VERSION);
+                throw new IllegalStateException("Unsupported metadata record version " + version
+                        + "; this build reads " + VERSION + " and " + VERSION_MULTIPART);
             }
             String key = in.readUTF();
             long size = in.readLong();
@@ -110,15 +147,105 @@ final class MetadataCodec {
             if (chunkCount < 0) {
                 throw new IllegalStateException("Corrupt metadata record for " + key + ": chunk count " + chunkCount);
             }
-            List<String> chunkHashes = new ArrayList<>(chunkCount);
-            for (int i = 0; i < chunkCount; i++) {
-                chunkHashes.add(readHash(in));
-            }
+            List<String> chunkHashes = readHashes(in, chunkCount);
             String etag = readHash(in);
-            return new ObjectMetadata(key, size, etag, contentType, createdAt, chunkHashes);
+            int parts = 0;
+            if (version == VERSION_MULTIPART) {
+                parts = in.readInt();
+                if (parts <= 0) {
+                    throw new IllegalStateException("Corrupt metadata record for " + key + ": part count " + parts);
+                }
+            }
+            return new ObjectMetadata(key, size, etag, contentType, createdAt, chunkHashes, parts);
         } catch (IOException e) {
             throw new UncheckedIOException("Decoding a metadata record failed", e);
         }
+    }
+
+    static byte[] encodeUpload(MultipartUpload upload) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(64);
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeByte(UPLOAD_VERSION);
+            out.writeUTF(upload.key());
+            out.writeUTF(upload.contentType());
+            writeInstant(out, upload.createdAt());
+            writeInstant(out, upload.updatedAt());
+        } catch (IOException e) {
+            throw new UncheckedIOException("Encoding upload " + upload.uploadId() + " failed", e);
+        }
+        return bytes.toByteArray();
+    }
+
+    static MultipartUpload decodeUpload(String uploadId, byte[] value) {
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(value))) {
+            requireVersion(in.readByte(), UPLOAD_VERSION, "upload");
+            String key = in.readUTF();
+            String contentType = in.readUTF();
+            Instant createdAt = readInstant(in);
+            Instant updatedAt = readInstant(in);
+            return new MultipartUpload(uploadId, key, contentType, createdAt, updatedAt);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Decoding upload " + uploadId + " failed", e);
+        }
+    }
+
+    static byte[] encodePart(PartMetadata part) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(64 + part.chunkHashes().size() * HASH_BYTES);
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeByte(PART_VERSION);
+            out.writeLong(part.size());
+            writeInstant(out, part.createdAt());
+            out.writeInt(part.chunkHashes().size());
+            for (String hash : part.chunkHashes()) {
+                out.write(hashToBytes(hash));
+            }
+            out.write(hashToBytes(part.etag()));
+        } catch (IOException e) {
+            throw new UncheckedIOException("Encoding part " + part.partNumber() + " of " + part.uploadId() + " failed", e);
+        }
+        return bytes.toByteArray();
+    }
+
+    static PartMetadata decodePart(String uploadId, int partNumber, byte[] value) {
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(value))) {
+            requireVersion(in.readByte(), PART_VERSION, "part");
+            long size = in.readLong();
+            Instant createdAt = readInstant(in);
+            int chunkCount = in.readInt();
+            if (chunkCount < 0) {
+                throw new IllegalStateException("Corrupt part record " + partNumber + " of " + uploadId
+                        + ": chunk count " + chunkCount);
+            }
+            List<String> chunkHashes = readHashes(in, chunkCount);
+            String etag = readHash(in);
+            return new PartMetadata(uploadId, partNumber, size, etag, createdAt, chunkHashes);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Decoding part " + partNumber + " of " + uploadId + " failed", e);
+        }
+    }
+
+    private static void requireVersion(byte version, byte expected, String what) {
+        if (version != expected) {
+            throw new IllegalStateException("Unsupported " + what + " record version " + version
+                    + "; this build reads " + expected);
+        }
+    }
+
+    private static void writeInstant(DataOutputStream out, Instant at) throws IOException {
+        out.writeLong(at.getEpochSecond());
+        out.writeInt(at.getNano());
+    }
+
+    private static Instant readInstant(DataInputStream in) throws IOException {
+        return Instant.ofEpochSecond(in.readLong(), in.readInt());
+    }
+
+    private static List<String> readHashes(DataInputStream in, int count) throws IOException {
+        List<String> hashes = new ArrayList<>(Math.min(count, 1 << 16));
+        for (int i = 0; i < count; i++) {
+            hashes.add(readHash(in));
+        }
+        return hashes;
     }
 
     static byte[] encodeRefCount(long count) {

@@ -885,6 +885,29 @@ class ObjectStorageServiceTest {
         @Override public void retain(String hash) { delegate.retain(hash); }
         @Override public List<String> release(List<String> hashes) { return delegate.release(hashes); }
         @Override public List<String> commit(ObjectMetadata metadata) { return delegate.commit(metadata); }
+        @Override public void createUpload(com.deepstorage.common.api.MultipartUpload upload) {
+            delegate.createUpload(upload);
+        }
+        @Override public Optional<com.deepstorage.common.api.MultipartUpload> getUpload(String id) {
+            return delegate.getUpload(id);
+        }
+        @Override public List<com.deepstorage.common.api.MultipartUpload> uploadsAfter(String after, int limit) {
+            return delegate.uploadsAfter(after, limit);
+        }
+        @Override public Optional<List<com.deepstorage.chunk.metadata.PartMetadata>> parts(String id) {
+            return delegate.parts(id);
+        }
+        @Override public List<String> commitPart(com.deepstorage.chunk.metadata.PartMetadata part) {
+            return delegate.commitPart(part);
+        }
+        @Override public CompleteResult completeUpload(String id, java.util.function.Function<
+                List<com.deepstorage.chunk.metadata.PartMetadata>, ObjectMetadata> assemble) {
+            return delegate.completeUpload(id, assemble);
+        }
+        @Override public Optional<List<String>> abortUpload(String id,
+                java.util.function.Predicate<com.deepstorage.common.api.MultipartUpload> onlyIf) {
+            return delegate.abortUpload(id, onlyIf);
+        }
     }
 
     /** Delegates everything; can hold an unlink before it deletes, and report blob writes. */

@@ -1,5 +1,6 @@
 package com.deepstorage.chunk.metadata;
 
+import com.deepstorage.common.api.MultipartUpload;
 import com.deepstorage.common.api.ObjectMetadata;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -183,5 +184,82 @@ class MetadataCodecTest {
         assertEquals("docs/a.bin", MetadataCodec.decodeKey(MetadataCodec.encodeKey("docs/a.bin")));
         assertTrue(java.util.Arrays.compare(
                 MetadataCodec.encodeKey("docs/a.bin"), MetadataCodec.encodeKey("docs/b.bin")) < 0);
+    }
+
+    // --- multipart -----------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a multipart object round-trips with its part count, as version 2")
+    void roundTripsMultipartObject() throws Exception {
+        ObjectMetadata original = new ObjectMetadata("movie.mp4", 3 * 4096L, hash("composite"), "video/mp4",
+                Instant.parse("2026-12-01T10:15:30.5Z"), List.of(hash("A"), hash("B"), hash("A")), 3);
+
+        byte[] encoded = MetadataCodec.encodeObject(original);
+
+        assertEquals(MetadataCodec.VERSION_MULTIPART, encoded[0]);
+        assertEquals(original, MetadataCodec.decodeObject(encoded));
+    }
+
+    @Test
+    @DisplayName("an object from a single upload is still written as version 1, byte for byte")
+    void singleUploadObjectsKeepVersion1() throws Exception {
+        ObjectMetadata plain = metadata("k", Instant.EPOCH, List.of(hash("A")));
+
+        byte[] encoded = MetadataCodec.encodeObject(plain);
+
+        assertEquals(MetadataCodec.VERSION, encoded[0], "older builds must still read every non-multipart object");
+        assertEquals(1 + 3 + 8 + 26 + 12 + 4 + 32 + 32, encoded.length, "no trailing part count");
+    }
+
+    @Test
+    @DisplayName("a version 2 record with a non-positive part count is refused")
+    void refusesCorruptPartCount() throws Exception {
+        byte[] encoded = MetadataCodec.encodeObject(new ObjectMetadata("k", 1, hash("e"), "x/y", Instant.EPOCH,
+                List.of(hash("A")), 2));
+        encoded[encoded.length - 1] = 0;
+
+        assertThrows(IllegalStateException.class, () -> MetadataCodec.decodeObject(encoded));
+    }
+
+    @Test
+    @DisplayName("an upload record round-trips, nanoseconds included")
+    void roundTripsUpload() {
+        MultipartUpload upload = new MultipartUpload("0123456789abcdef0123456789abcdef", "dir/movie.mp4",
+                "video/mp4; codecs=avc1", Instant.ofEpochSecond(1_790_000_000L, 1),
+                Instant.ofEpochSecond(1_790_000_100L, 999_999_999));
+
+        assertEquals(upload, MetadataCodec.decodeUpload(upload.uploadId(), MetadataCodec.encodeUpload(upload)));
+    }
+
+    @Test
+    @DisplayName("a part record round-trips, chunk order and repeats included")
+    void roundTripsPart() throws Exception {
+        PartMetadata part = new PartMetadata("0123456789abcdef0123456789abcdef", 42, 12_345L, hash("part"),
+                Instant.ofEpochSecond(1_790_000_000L, 7), List.of(hash("A"), hash("B"), hash("A")));
+
+        assertEquals(part, MetadataCodec.decodePart(part.uploadId(), 42, MetadataCodec.encodePart(part)));
+    }
+
+    @Test
+    @DisplayName("an empty part round-trips")
+    void roundTripsEmptyPart() throws Exception {
+        PartMetadata part = new PartMetadata("0123456789abcdef0123456789abcdef", 1, 0L, hash(""),
+                Instant.EPOCH, List.of());
+
+        assertEquals(part, MetadataCodec.decodePart(part.uploadId(), 1, MetadataCodec.encodePart(part)));
+    }
+
+    @Test
+    @DisplayName("upload and part records from a newer version are refused")
+    void refusesUnknownUploadAndPartVersions() throws Exception {
+        byte[] upload = MetadataCodec.encodeUpload(new MultipartUpload("0123456789abcdef0123456789abcdef", "k",
+                "x/y", Instant.EPOCH, Instant.EPOCH));
+        upload[0] = 9;
+        byte[] part = MetadataCodec.encodePart(new PartMetadata("0123456789abcdef0123456789abcdef", 1, 0L,
+                hash(""), Instant.EPOCH, List.of()));
+        part[0] = 9;
+
+        assertThrows(IllegalStateException.class, () -> MetadataCodec.decodeUpload("id", upload));
+        assertThrows(IllegalStateException.class, () -> MetadataCodec.decodePart("id", 1, part));
     }
 }

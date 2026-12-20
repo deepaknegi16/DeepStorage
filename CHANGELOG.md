@@ -10,7 +10,43 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Content-defined chunking by default, with a recorded store layout — `pending` · 2026-11-29
+### Multipart upload — `pending` · 2026-12-20
+
+Roadmap item 6.
+
+- `POST /objects/{key}?uploads` starts an upload; `PUT …?uploadId=&partNumber=` stores a part
+  (1–10,000, any order, a re-send replaces it); `GET …?uploadId=` lists stored parts for resuming;
+  `POST …?uploadId=` completes from a JSON list of `{partNumber, etag}`; `DELETE …?uploadId=` aborts.
+- A part goes through exactly the write path a whole `PUT` does (`ingest` now delegates to a shared
+  `storeThenCommit`), and on success its chunks become **committed** references held by the part.
+  So a part is durable when its `200` is sent, survives a restart, and is never swept.
+- Completion is one atomic metadata write under the lock: it installs the object, moves the parts'
+  references to it, releases parts it does not list and the version it replaces, and drops the
+  upload. The listed ETags are checked inside that step, so a part re-uploaded concurrently
+  cannot slip in unseen; a stale or missing part, or an out-of-order list, is a `400` naming it.
+- The object's ETag is `"sha256:<hex>-<parts>"`, the SHA-256 over the parts' raw digests: the S3
+  scheme, with SHA-256. Hashing the object's own bytes would mean reading them all back during
+  the completion request. `ObjectSummary` and `ObjectMetadata` gain `parts` (0 for a single
+  upload), boxed so JSON from an older build still reads.
+- Uploads idle for `deepstorage.multipart.expire-after` (7 days, measured from the last part) are
+  aborted hourly; the "still idle?" test is made under the lock, so one that just made progress
+  survives.
+- Storage: RocksDB gains `uploads` and `parts` column families, created on open, so existing stores
+  open unchanged. Object records gain a version 2 with a part count, **written only for multipart
+  objects**, so every other object stays version 1 byte for byte.
+- Plain object routes now declare `!uploadId`: a part `PUT` missing `partNumber` is a `400`, never
+  an overwrite of the object with one part's bytes.
+- Caught before commit: a new data-service reading an old chunk-service's JSON (no `parts`) failed
+  every upload and listing, because Jackson 3 refuses a missing primitive. Found by a client test.
+- Not done: a public listing of uploads in progress (they are listed internally for expiry), and
+  naming affected uploads in a scrub report (a damaged part chunk is reported by hash).
+- Verified: 423 automated tests (+89: 19 contract cases × 2 stores including a 16-thread invariant
+  over objects and parts, +4 persistence, +7 codec, 21 service, +1 sweep, 4 HTTP integration, +14
+  data-service); `e2e.sh` 86/86 (+23, run twice on one store); `durability.sh` 35/35 (+9: an upload
+  started before a restart is kept by a sweep after it and completes); `memory.sh` 5/5 (13–15 MiB
+  live heap). `memory.sh` does not push a part through; parts use the same streaming code as `PUT`.
+
+### Content-defined chunking by default, with a recorded store layout — `0366ede` · 2026-11-29
 
 Closes the "decide the chunking default" step.
 
@@ -236,9 +272,9 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Multipart upload** (item 6), for very large objects over unreliable links.
-2. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
+1. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
    replication.
-3. **Replication** (item 8). Turns the scrub's "missing, report only" and the read path's
+2. **Replication** (item 8). Turns the scrub's "missing, report only" and the read path's
    "corrupt, quarantine until re-upload" into automatic repair from a good copy.
-4. **S3-compatible surface** (item 9).
+3. **S3-compatible surface** (item 9). Multipart is already S3-shaped (`?uploads`, `?uploadId`,
+   `partNumber`, the `-N` ETag), so this is mostly bucket routing and the XML bodies.

@@ -51,9 +51,15 @@ java -jar data-service/target/data-service-*.jar
 | `HEAD` | `/objects/{key}` | Headers only |
 | `DELETE` | `/objects/{key}` | `204`, or `404` if absent |
 | `GET` | `/objects?prefix=&limit=` | `ListObjectsResponse` |
+| `POST` | `/objects/{key}?uploads` | Starts a multipart upload. `201` + `{uploadId, …}`. The request's `Content-Type` becomes the object's |
+| `PUT` | `/objects/{key}?uploadId=&partNumber=` | Raw body, one part (1–10,000). `200` + the part's `ETag`. Re-sending a part replaces it |
+| `GET` | `/objects/{key}?uploadId=` | The parts stored so far, in order, for resuming |
+| `POST` | `/objects/{key}?uploadId=` | Completes: JSON `{"parts":[{"partNumber":1,"etag":"…"},…]}`, ascending. `201` + `ObjectSummary` |
+| `DELETE` | `/objects/{key}?uploadId=` | Aborts: discards the upload and its parts. `204` |
 
-Keys may contain `/`. The `ETag` is the SHA-256 of the whole object, as `"sha256:<hex>"`.
-Errors are RFC 9457 problem documents, forwarded from storage unchanged.
+Keys may contain `/`. The `ETag` is the SHA-256 of the whole object, as `"sha256:<hex>"`, except
+for an object assembled from a multipart upload (see below). Errors are RFC 9457 problem
+documents, forwarded from storage unchanged.
 
 ```bash
 # Upload with -T (streams from disk). Never use curl -d: that sends a form encoding, which
@@ -67,6 +73,34 @@ curl -I         http://localhost:8080/objects/docs/report.bin
 curl            'http://localhost:8080/objects?prefix=docs/'
 curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 ```
+
+### Multipart uploads
+
+For large objects over unreliable links. Each part is stored durably as soon as its `PUT`
+returns, so a failed part is retried on its own, parts can go up in parallel, and an upload
+survives a restart of either service. A client that loses track asks which parts are stored.
+
+```bash
+id=$(curl -sS -X POST -H 'Content-Type: video/mp4' \
+          'http://localhost:8080/objects/media/movie.mp4?uploads' | jq -r .uploadId)
+split -b 64m movie.mp4 part.                        # part.aa, part.ab, ...
+n=0; for f in part.*; do n=$((n+1))
+  curl -sS -X PUT -T "$f" -H 'Content-Type: application/octet-stream' \
+       "http://localhost:8080/objects/media/movie.mp4?uploadId=$id&partNumber=$n" | jq -c '{partNumber, etag}'
+done | jq -s '{parts: .}' > parts.json
+curl -sS -X POST -H 'Content-Type: application/json' --data-binary @parts.json \
+     "http://localhost:8080/objects/media/movie.mp4?uploadId=$id"
+```
+
+- **Completing** names each part with the ETag its upload returned (bare hex, or the `ETag` header
+  as sent). A part re-uploaded since, by a retry the client lost track of, fails the completion
+  with `400` rather than being included unseen. Stored parts left out of the list are discarded.
+- **The object's ETag** is `"sha256:<hex>-<parts>"`, where `<hex>` is the SHA-256 over the parts'
+  raw SHA-256 digests in order: the same scheme S3 uses with MD5. It does not equal `sha256sum`
+  of the object; hashing the object's own bytes would mean reading all of them back at completion.
+- **Abandoned uploads** keep their parts' space until no part has been stored for
+  `deepstorage.multipart.expire-after` (7 days), then are aborted automatically.
+- An upload id is found only under the key it was started for; anything else is `404`.
 
 ## Configuration
 
@@ -84,6 +118,8 @@ curl -X DELETE  http://localhost:8080/objects/docs/report.bin
 | `deepstorage.sweep.staging-grace` | `15m` | chunk-service: staging files younger than this may belong to a write in progress |
 | `deepstorage.scrub.enabled` / `interval` / `initial-delay` | `true` / `24h` / `1h` | chunk-service: integrity scrub of every committed blob |
 | `deepstorage.scrub.max-read-rate` | `64MB` | chunk-service: ceiling on the scrub's reads per second; `0` for none |
+| `deepstorage.multipart.expire-after` | `7d` | chunk-service: abort an upload once no part has been stored for this long |
+| `deepstorage.multipart.reap-interval` / `reap-initial-delay` | `1h` / `10m` | chunk-service: delay between expiry passes, and before the first |
 | `deepstorage.chunk-service.base-url` | `http://localhost:8081` | data-service |
 | `server.tomcat.threads.max` | `32` (chunk-service) | One chunk-size buffer per in-flight upload thread, so worst-case upload buffers are `threads.max × chunk-size` |
 
@@ -105,9 +141,9 @@ and `chunk-size` in `<root>/layout.properties` when it is created, and every sta
 ## Verifying
 
 ```bash
-./mvnw verify                      # 334 unit, slice, and integration tests
-scripts/e2e.sh                     # 63 checks against two running services
-scripts/durability.sh              # 26 checks: metadata and the store layout survive a restart; a kill -9 mid-upload is swept clean
+./mvnw verify                      # 423 unit, slice, and integration tests
+scripts/e2e.sh                     # 86 checks against two running services
+scripts/durability.sh              # 35 checks: metadata, the store layout and a multipart upload survive a restart; a kill -9 mid-upload is swept clean
 scripts/memory.sh                  # 5 checks: 3 GiB through 256 MiB heaps leaves < 64 MiB live heap
 ```
 

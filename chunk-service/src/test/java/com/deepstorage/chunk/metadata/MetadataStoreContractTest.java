@@ -2,6 +2,7 @@ package com.deepstorage.chunk.metadata;
 
 import com.deepstorage.chunk.metadata.MetadataStore.DeleteResult;
 import com.deepstorage.chunk.metadata.MetadataStore.ListPage;
+import com.deepstorage.common.api.MultipartUpload;
 import com.deepstorage.common.api.ObjectMetadata;
 import com.deepstorage.common.api.ObjectSummary;
 import org.junit.jupiter.api.AfterEach;
@@ -588,6 +589,273 @@ abstract class MetadataStoreContractTest {
         }
     }
 
+    // --- multipart uploads --------------------------------------------------------------------
+
+    private static final Instant T0 = Instant.parse("2026-12-01T00:00:00Z");
+
+    /** A valid upload id (32 hex) for a readable label. */
+    protected static String uid(String label) {
+        return h("upload-" + label).substring(0, 32);
+    }
+
+    private MultipartUpload startUpload(String label, String key) {
+        MultipartUpload upload = new MultipartUpload(uid(label), key, "video/mp4", T0, T0);
+        store.createUpload(upload);
+        return upload;
+    }
+
+    /** Mirrors a part upload: retain every chunk, then commit the part. */
+    private List<String> storePart(String label, int number, Instant at, String... chunks) {
+        for (String chunk : chunks) {
+            store.retain(chunk);
+        }
+        return store.commitPart(part(label, number, at, chunks));
+    }
+
+    private static PartMetadata part(String label, int number, Instant at, String... chunks) {
+        return new PartMetadata(uid(label), number, chunks.length * 1024L, h("part-" + label + number + at),
+                at, List.of(chunks));
+    }
+
+    /** Concatenates every stored part, in order, as the multipart service does for a full list. */
+    private static ObjectMetadata allParts(String key, List<PartMetadata> parts) {
+        return new ObjectMetadata(key, parts.stream().mapToLong(PartMetadata::size).sum(), h("composite"),
+                "video/mp4", T0, parts.stream().flatMap(p -> p.chunkHashes().stream()).toList(), parts.size());
+    }
+
+    @Nested
+    @DisplayName("multipart uploads")
+    class MultipartUploads {
+
+        @Test
+        @DisplayName("a new upload has no parts, and an unknown one is absent")
+        void newUploadIsEmpty() {
+            MultipartUpload upload = startUpload("u", "movie.mp4");
+
+            assertEquals(Optional.of(upload), store.getUpload(uid("u")));
+            assertEquals(Optional.of(List.of()), store.parts(uid("u")));
+            assertEquals(Optional.empty(), store.getUpload(uid("other")));
+            assertEquals(Optional.empty(), store.parts(uid("other")));
+        }
+
+        @Test
+        @DisplayName("creating an upload twice under one id is refused")
+        void duplicateIdRefused() {
+            startUpload("u", "movie.mp4");
+            assertThrows(IllegalStateException.class, () -> startUpload("u", "other.mp4"));
+            assertEquals("movie.mp4", store.getUpload(uid("u")).orElseThrow().key());
+        }
+
+        @Test
+        @DisplayName("a stored part holds committed references, not pins")
+        void partReferencesAreCommitted() {
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0, h("A"), h("B"));
+
+            assertEquals(1, refCount(h("A")));
+            assertTrue(store.isCommitted(h("A")), "a part's chunks must be safe from the sweep and scrubbed");
+            assertThrows(IllegalStateException.class, () -> store.release(List.of(h("A"))),
+                    "no pin is left to release");
+        }
+
+        @Test
+        @DisplayName("parts are listed in number order whatever order they arrived in")
+        void partsInNumberOrder() {
+            startUpload("u", "movie.mp4");
+            storePart("u", 3, T0, h("C"));
+            storePart("u", 1, T0, h("A"));
+            storePart("u", 2, T0, h("B"));
+
+            assertEquals(List.of(1, 2, 3),
+                    store.parts(uid("u")).orElseThrow().stream().map(PartMetadata::partNumber).toList());
+        }
+
+        @Test
+        @DisplayName("re-uploading a part replaces it and orphans what only the old one held")
+        void replacingAPart() {
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0, h("A"), h("B"));
+
+            List<String> orphans = storePart("u", 1, T0.plusSeconds(1), h("A"), h("C"));
+
+            assertEquals(List.of(h("B")), orphans);
+            assertEquals(Map.of(h("A"), 1, h("C"), 1), refCounts());
+            assertEquals(1, store.parts(uid("u")).orElseThrow().size());
+        }
+
+        @Test
+        @DisplayName("storing a part moves the upload's updatedAt forward, never back")
+        void partTouchesTheUpload() {
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0.plusSeconds(60), h("A"));
+            assertEquals(T0.plusSeconds(60), store.getUpload(uid("u")).orElseThrow().updatedAt());
+
+            storePart("u", 2, T0.plusSeconds(30), h("B"));
+            assertEquals(T0.plusSeconds(60), store.getUpload(uid("u")).orElseThrow().updatedAt());
+            assertEquals(T0, store.getUpload(uid("u")).orElseThrow().createdAt());
+        }
+
+        @Test
+        @DisplayName("a part for a missing upload is refused and leaves the caller's pins in place")
+        void partForMissingUpload() {
+            store.retain(h("A"));
+
+            assertThrows(UploadNotFoundException.class, () -> store.commitPart(part("gone", 1, T0, h("A"))));
+            assertEquals(1, refCount(h("A")));
+            assertEquals(List.of(h("A")), store.release(List.of(h("A"))), "the caller unwinds as usual");
+        }
+
+        @Test
+        @DisplayName("a part needs a pin per occurrence, like a commit")
+        void partRequiresPins() {
+            startUpload("u", "movie.mp4");
+            store.retain(h("A"));
+
+            assertThrows(IllegalStateException.class, () -> store.commitPart(part("u", 1, T0, h("A"), h("A"))));
+            assertEquals(Optional.of(List.of()), store.parts(uid("u")));
+            assertEquals(1, refCount(h("A")));
+        }
+
+        @Test
+        @DisplayName("completion moves the parts' references to the object, orphaning nothing")
+        void completeTransfersReferences() {
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0, h("A"), h("B"));
+            storePart("u", 2, T0, h("B"), h("C"));
+
+            MetadataStore.CompleteResult result = store.completeUpload(uid("u"), parts -> allParts("movie.mp4", parts));
+
+            assertEquals(List.of(), result.orphans());
+            assertEquals(List.of(h("A"), h("B"), h("B"), h("C")), store.get("movie.mp4").orElseThrow().chunkHashes());
+            assertEquals(2, store.get("movie.mp4").orElseThrow().parts());
+            assertEquals(Map.of(h("A"), 1, h("B"), 2, h("C"), 1), refCounts());
+            assertEquals(Optional.empty(), store.getUpload(uid("u")));
+            assertEquals(Optional.empty(), store.parts(uid("u")));
+        }
+
+        @Test
+        @DisplayName("completion orphans the chunks of parts it leaves out")
+        void completeDiscardsUnusedParts() {
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0, h("A"));
+            storePart("u", 2, T0, h("X"));
+            storePart("u", 3, T0, h("C"));
+
+            MetadataStore.CompleteResult result = store.completeUpload(uid("u"), parts -> allParts("movie.mp4",
+                    parts.stream().filter(p -> p.partNumber() != 2).toList()));
+
+            assertEquals(List.of(h("X")), result.orphans());
+            assertEquals(Map.of(h("A"), 1, h("C"), 1), refCounts());
+        }
+
+        @Test
+        @DisplayName("completion replaces the object at the key, keeping chunks the versions share")
+        void completeOverwrites() {
+            ingest("movie.mp4", h("A"), h("OLD"));
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0, h("A"), h("NEW"));
+
+            MetadataStore.CompleteResult result = store.completeUpload(uid("u"), parts -> allParts("movie.mp4", parts));
+
+            assertEquals(List.of(h("OLD")), result.orphans());
+            assertEquals(Map.of(h("A"), 1, h("NEW"), 1), refCounts());
+            assertEquals(1, objectCount());
+        }
+
+        @Test
+        @DisplayName("a failing assembly changes nothing")
+        void failedAssemblyIsAllOrNothing() {
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0, h("A"));
+
+            assertThrows(IllegalArgumentException.class, () -> store.completeUpload(uid("u"), parts -> {
+                throw new IllegalArgumentException("part 2 has not been uploaded");
+            }));
+            assertEquals(1, store.parts(uid("u")).orElseThrow().size());
+            assertEquals(Map.of(h("A"), 1), refCounts());
+            assertEquals(0, objectCount());
+        }
+
+        @Test
+        @DisplayName("an assembly naming a chunk no part holds, or another key, is refused")
+        void assemblyIsChecked() {
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0, h("A"));
+
+            assertThrows(IllegalStateException.class, () -> store.completeUpload(uid("u"),
+                    parts -> new ObjectMetadata("movie.mp4", 2048, h("e"), "video/mp4", T0,
+                            List.of(h("A"), h("A")), 1)));
+            assertThrows(IllegalStateException.class, () -> store.completeUpload(uid("u"),
+                    parts -> allParts("elsewhere.mp4", parts)));
+            assertEquals(Map.of(h("A"), 1), refCounts());
+            assertEquals(0, objectCount());
+        }
+
+        @Test
+        @DisplayName("completing a missing upload is not found")
+        void completeMissing() {
+            assertThrows(UploadNotFoundException.class,
+                    () -> store.completeUpload(uid("gone"), parts -> allParts("x", parts)));
+        }
+
+        @Test
+        @DisplayName("abort releases every part and forgets the upload")
+        void abortReleasesEverything() {
+            ingest("other.bin", h("SHARED"));
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0, h("A"), h("SHARED"));
+            storePart("u", 2, T0, h("A"));
+
+            List<String> orphans = store.abortUpload(uid("u"), upload -> true).orElseThrow();
+
+            assertEquals(List.of(h("A")), orphans, "SHARED is still held by other.bin");
+            assertEquals(Map.of(h("SHARED"), 1), refCounts());
+            assertEquals(Optional.empty(), store.getUpload(uid("u")));
+        }
+
+        @Test
+        @DisplayName("abort is conditional: a refused predicate or a missing upload changes nothing")
+        void abortIsConditional() {
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0, h("A"));
+
+            assertEquals(Optional.empty(), store.abortUpload(uid("u"), upload -> false));
+            assertEquals(Map.of(h("A"), 1), refCounts());
+            assertEquals(Optional.empty(), store.abortUpload(uid("gone"), upload -> true));
+        }
+
+        @Test
+        @DisplayName("an in-flight pin keeps a chunk alive through an abort")
+        void pinOutlivesAbort() {
+            startUpload("u", "movie.mp4");
+            storePart("u", 1, T0, h("A"));
+            store.retain(h("A"));   // a concurrent upload of the same content
+
+            assertEquals(List.of(), store.abortUpload(uid("u"), upload -> true).orElseThrow());
+            assertTrue(store.isReferenced(h("A")));
+        }
+
+        @Test
+        @DisplayName("uploads page cleanly in id order")
+        void uploadsPage() {
+            List<String> ids = new ArrayList<>();
+            for (int i = 0; i < 5; i++) {
+                ids.add(startUpload("u" + i, "k" + i).uploadId());
+            }
+            ids.sort(null);
+
+            List<String> seen = new ArrayList<>();
+            String after = null;
+            List<MultipartUpload> page;
+            do {
+                page = store.uploadsAfter(after, 2);
+                page.forEach(u -> seen.add(u.uploadId()));
+                after = page.isEmpty() ? after : page.getLast().uploadId();
+            } while (page.size() == 2);
+            assertEquals(ids, seen);
+        }
+    }
+
     @Nested
     @DisplayName("concurrency")
     class Concurrency {
@@ -652,6 +920,94 @@ abstract class MetadataStoreContractTest {
             }
             assertEquals(expected, refCounts(),
                     "rc[h] must equal the surviving chunk-list occurrences of h once nothing is in flight");
+        }
+
+        /**
+         * The same invariant with multipart uploads in the mix: parts stored, replaced, completed
+         * into objects and aborted, concurrently with whole-object writes and deletes. The count
+         * must equal the occurrences across surviving objects <em>and</em> stored parts.
+         */
+        @Test
+        @DisplayName("reference counts match objects plus stored parts after concurrent multipart traffic")
+        void invariantHoldsWithMultipartTraffic() throws Exception {
+            int threads = 16;
+            int opsPerThread = 300;
+            int uploadSlots = 6;
+            List<String> pool = List.of(h("A"), h("B"), h("C"), h("D"), h("E"));
+
+            CountDownLatch start = new CountDownLatch(1);
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            List<Thread> workers = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                int id = t;
+                workers.add(Thread.ofPlatform().start(() -> {
+                    Random rnd = new Random(id);
+                    try {
+                        start.await();
+                        for (int i = 0; i < opsPerThread; i++) {
+                            int slot = rnd.nextInt(uploadSlots);
+                            String uploadId = uid("slot" + slot);
+                            String key = "key-" + slot;
+                            List<String> chunks = new ArrayList<>();
+                            for (int c = 0; c < 1 + rnd.nextInt(3); c++) {
+                                chunks.add(pool.get(rnd.nextInt(pool.size())));
+                            }
+                            switch (rnd.nextInt(6)) {
+                                case 0 -> {
+                                    try {
+                                        store.createUpload(new MultipartUpload(uploadId, key, "x/y", T0, T0));
+                                    } catch (IllegalStateException alreadyThere) {
+                                        // another thread started this slot's upload
+                                    }
+                                }
+                                case 1, 2 -> {
+                                    chunks.forEach(store::retain);
+                                    try {
+                                        store.commitPart(new PartMetadata(uploadId, 1 + rnd.nextInt(3), 1, h("p"),
+                                                T0, chunks));
+                                    } catch (UploadNotFoundException gone) {
+                                        store.release(chunks);   // the unwind ingest performs
+                                    }
+                                }
+                                case 3 -> {
+                                    try {
+                                        store.completeUpload(uploadId, parts -> allParts(key,
+                                                parts.stream().filter(p -> rnd.nextBoolean()).toList()));
+                                    } catch (UploadNotFoundException gone) {
+                                        // completed or aborted already
+                                    }
+                                }
+                                case 4 -> store.abortUpload(uploadId, upload -> true);
+                                default -> {
+                                    if (rnd.nextBoolean()) {
+                                        chunks.forEach(store::retain);
+                                        store.commit(metadata(key, chunks.toArray(String[]::new)));
+                                    } else {
+                                        store.delete(key);
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Throwable e) {
+                        failure.compareAndSet(null, e);
+                    }
+                }));
+            }
+            start.countDown();
+            for (Thread w : workers) {
+                w.join();
+            }
+            assertNull(failure.get(), () -> "worker failed: " + failure.get());
+
+            Map<String, Integer> expected = new HashMap<>();
+            for (int slot = 0; slot < uploadSlots; slot++) {
+                store.get("key-" + slot).ifPresent(md ->
+                        md.chunkHashes().forEach(h -> expected.merge(h, 1, Integer::sum)));
+                store.parts(uid("slot" + slot)).ifPresent(parts -> parts.forEach(p ->
+                        p.chunkHashes().forEach(h -> expected.merge(h, 1, Integer::sum))));
+            }
+            assertEquals(expected, refCounts(),
+                    "rc[h] must equal the occurrences across surviving objects and stored parts");
         }
     }
 }

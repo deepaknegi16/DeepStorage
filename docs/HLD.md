@@ -1,6 +1,6 @@
 # DeepStorage — High Level Design
 
-**Status:** Milestone 1 implemented and verified; metadata persistence and in-memory pins added · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-10-24
+**Status:** Milestone 1 implemented and verified; persistence, verified reads, range reads, scrub, content-defined chunking and multipart upload added since · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-12-20
 
 ---
 
@@ -61,6 +61,15 @@ the durable committed counts, under the same lock, and `commit` converts an uplo
 committed references in the batch that installs the object. Ingest drops from one metadata fsync
 per chunk to one per object, downloads write nothing, and a crash mid-upload no longer leaves a
 reference count that nothing can ever release. Closes roadmap item 2.
+
+### Added since: multipart upload
+
+An object can be sent as up to 10,000 numbered parts, each its own request, then assembled. A
+part is durable when its response is sent: its chunks become committed references held by the
+part, so a failed part is retried alone, parts upload in parallel, and an upload survives a
+restart. Completion moves the parts' references to the object in one atomic write. The object's
+ETag is the SHA-256 over its parts' digests, marked `-<parts>`; uploads idle for 7 days are
+aborted. Closes roadmap item 6.
 
 ---
 
@@ -134,12 +143,26 @@ An object is metadata; the bytes live in blobs.
 erDiagram
     OBJECT ||--o{ CHUNK_REF : "ordered list"
     CHUNK_REF }o--|| BLOB : "addresses"
+    UPLOAD ||--o{ PART : "numbered"
+    PART ||--o{ CHUNK_REF : "ordered list"
     OBJECT {
         string key PK
         long   size
-        string etag "SHA-256 of whole object"
+        string etag "SHA-256 of whole object, or of its parts' digests"
         string contentType
         instant createdAt
+        list   chunkHashes "ordered, may repeat"
+        int    parts "0 unless assembled from a multipart upload"
+    }
+    UPLOAD {
+        string uploadId PK "128 random bits"
+        string key "the object it will become"
+        instant updatedAt "last part stored; drives expiry"
+    }
+    PART {
+        int    partNumber PK "1..10000"
+        long   size
+        string etag "SHA-256 of the part"
         list   chunkHashes "ordered, may repeat"
     }
     BLOB {
@@ -151,13 +174,16 @@ erDiagram
 Two keyspaces:
 
 - `objects`: `key → ObjectMetadata`, ordered so a prefix listing is a range scan.
-- `chunkRefs`: `hash → int`, the **occurrences across committed objects**. This is the durable
-  half of the count.
+- `chunkRefs`: `hash → int`, the **occurrences across committed objects and stored parts**. This
+  is the durable half of the count.
+- `uploads` and `parts`: multipart uploads in progress, and their parts by number. A part holds
+  committed references, not pins, because it must outlive its request and the process.
 
 The other half, **in-flight pins** from uploads not yet committed and downloads still streaming,
 is held in memory only (§6.2). A blob is unreachable, and can be unlinked, when both are zero.
 
-In RocksDB these are two column families. Keys are UTF-8, so RocksDB's bytewise comparator gives
+In RocksDB these are four column families; a store from before multipart uploads opens unchanged
+and gains the two empty ones. Keys are UTF-8, so RocksDB's bytewise comparator gives
 exactly code-point order, matching the in-memory store's ordering for every key in the Basic
 Multilingual Plane. Values use an explicit versioned binary format rather than JSON: this is a
 durable format, and delegating it to a JSON mapper would tie bytes already on disk to that
@@ -213,6 +239,37 @@ truncated body on an otherwise successful response.
 Remove the metadata entry, drop one reference per chunk occurrence, unlink whatever reached
 zero. Idempotent in effect: a second delete is a 404.
 
+
+### 5.4 Multipart upload
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant D as data-service
+    participant K as chunk-service
+    participant M as MetadataStore
+
+    C->>D: POST /objects/movie.mp4?uploads
+    D->>K: POST /internal/uploads?key=…
+    K->>M: createUpload (durable)
+    K-->>C: 201 {uploadId}
+    par each part, any order, retried alone
+        C->>D: PUT ?uploadId=…&partNumber=n (body streamed)
+        D->>K: PUT /internal/uploads/{id}/parts/n
+        K->>K: chunk, retain, write blobs: the same path as a whole PUT
+        K->>M: commitPart: pins → committed refs held by the part
+        K-->>C: 200 + part ETag
+    end
+    C->>D: POST ?uploadId=… {parts: [{n, etag}, …]}
+    D->>K: POST /internal/uploads/{id}/complete
+    K->>M: completeUpload: one batch installs the object,<br/>moves the parts' refs to it, drops the upload
+    M-->>K: orphans (unlisted parts, replaced version)
+    K-->>C: 201 + ObjectSummary, ETag "sha256:…-N"
+```
+
+The check that the listed ETags match the stored parts runs under the metadata lock, inside the
+same atomic step that installs the object, so a part re-uploaded concurrently can never slip in
+between being checked and being used.
 ---
 
 ## 6. The three decisions that carry correctness
@@ -337,6 +394,9 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 | Corruption is detected, not corrected | The scrub (daily) or a read finds it; a corrupt chunk then fails every read of the objects using it until its content is uploaded again, and a missing one can only be reported; the partial edge chunks of a range are not verified | Replication, so a corrupt copy can be replaced from a good one |
 | Crash leftovers wait for the sweep | A crash between writing a blob and committing its object leaves the blob on disk until the next orphan sweep (hourly by default) | Run the sweep on demand; it is idempotent and safe under load |
 | No parent-directory fsync | A crash right after a blob's atomic rename can lose the directory entry | Java exposes no portable primitive; needs a JNI or external call |
+| Multipart ETag is not the object's digest | `"sha256:<hex>-N"` digests the parts' digests, so it cannot be checked with `sha256sum`; the same object uploaded with different part sizes gets a different ETag | Clients verify each part's ETag as they go; a whole-object digest would mean reading every byte back at completion |
+| Abandoned uploads hold space | Parts are committed references, so the sweep never touches them; an abandoned upload's blobs stay until it has been idle for `expire-after` (7 days) | Abort explicitly, or lower `deepstorage.multipart.expire-after` |
+| Part boundaries cut chunks | Each part is chunked on its own, so the same bytes uploaded whole and in parts dedup everywhere except the chunks at part boundaries | Inherent to chunking parts independently, as each arrives |
 | Content-defined chunking costs upload speed | ~40% slower uploads of new content than fixed (more chunks, plus the scan) | Create the store with `chunking=fixed` for write-once content; stores from before layouts were recorded stay fixed |
 | A store's layout is fixed at creation | Changing `chunking` or `chunk-size` is refused at startup | `allow-layout-change=true` switches deliberately; content stored before it does not dedup against uploads after |
 | No auth | Anyone reachable can read and write | Gateway auth at data-service |
@@ -363,7 +423,10 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
    normalized chunking. A 1-byte insert into a 256 MiB object stores 1 new blob instead of 65, for
    ~40% slower uploads of new content. Each store records its layout at creation and refuses a
    different one at startup, so existing stores stay fixed and nothing switches by accident.
-6. **Multipart upload** — required for very large objects over unreliable links.
+6. ~~**Multipart upload**~~ — **done.** Parts go through the same write path as whole objects and
+   hold committed references, so an upload survives a restart and the sweep. Completion is one
+   atomic metadata write that moves the parts' references to the object; the ETag digests the
+   parts' digests. Idle uploads expire after 7 days.
 7. **Shared metadata tier** — the real fix for single-instance: a networked metadata service or
    key-space sharding, which is also the precondition for replication.
 8. **Replication and erasure coding** — real durability, once placement is no longer one disk.
@@ -375,15 +438,15 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 
 | Layer | Coverage |
 |---|---|
-| Unit (280 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired; the orphan sweep's reclaim, keep and refuse decisions; RFC 9110 range parsing and every range ending on a chunk boundary; corrupt and truncated chunks failing the read, quarantined, and repaired by re-upload; the scrub's missing, corrupt, paging and throttling behaviour; the pipelined blob writes (commit waits for durability, failure and abort unwind cleanly, bounded in flight); FastCDC frozen boundaries, edit locality against fixed chunking, bounds, read-granularity independence, and ranges at every variable chunk boundary; the store layout's resolution: new, unrecorded-with-data, adopted, refused, deliberately changed, and an unreadable record |
-| Slice and client (21) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding; `Range`/`If-Range` forwarded and `206`/`416` relayed; a committed response aborted rather than given a problem body |
-| Integration (15) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json, the sweep endpoint, every kind of range answer, a corrupt chunk aborting the download, the scrub endpoint |
-| End-to-end (63 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling, ranges across a chunk boundary, a flipped byte failing the download through both hops and repaired by re-upload; a scrub finding a corrupt and a missing blob nobody had read |
-| Durability (26 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive, and that an unset `chunking` adopts the recorded layout; a different layout is refused; **`kill -9` mid-upload, restart, and the sweep reclaims exactly the stranded blobs**; a second instance refuses the same root |
+| Unit (348 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired; the orphan sweep's reclaim, keep and refuse decisions; RFC 9110 range parsing and every range ending on a chunk boundary; corrupt and truncated chunks failing the read, quarantined, and repaired by re-upload; the scrub's missing, corrupt, paging and throttling behaviour; the pipelined blob writes (commit waits for durability, failure and abort unwind cleanly, bounded in flight); FastCDC frozen boundaries, edit locality against fixed chunking, bounds, read-granularity independence, and ranges at every variable chunk boundary; the store layout's resolution: new, unrecorded-with-data, adopted, refused, deliberately changed, and an unreadable record; multipart uploads: parts holding committed references, replacement, completion moving references atomically and discarding unlisted parts, a failed or forged assembly changing nothing, conditional abort, a 16-thread invariant over objects **and stored parts**, uploads surviving a restart, the composite ETag, stale-ETag and out-of-order refusals, a part racing an abort unwinding to nothing, ranges across part boundaries, idle expiry sparing uploads that made progress, the sweep keeping part blobs |
+| Slice and client (35) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding; `Range`/`If-Range` forwarded and `206`/`416` relayed; a committed response aborted rather than given a problem body; the multipart routes, **a part `PUT` without `partNumber` refused rather than overwriting the object**, upload ids kept inside their path segment, and JSON from a build without `parts` still reading |
+| Integration (19) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json, the sweep endpoint, every kind of range answer, a corrupt chunk aborting the download, the scrub endpoint; a full multipart cycle under content-defined chunking with `If-Range` on the multipart ETag, and its `404`/`400` problem documents |
+| End-to-end (86 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling, ranges across a chunk boundary, a flipped byte failing the download through both hops and repaired by re-upload; a scrub finding a corrupt and a missing blob nobody had read; a multipart upload out of order, its composite ETag computed independently, a range across a part boundary, a stale ETag refused, and an abort reclaiming its blobs |
+| Durability (35 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive, **a multipart upload started before the restart is kept by a sweep after it and completes**, and that an unset `chunking` adopts the recorded layout; a different layout is refused; **`kill -9` mid-upload, restart, and the sweep reclaims exactly the stranded blobs**; a second instance refuses the same root |
 | Memory (5 checks) | `scripts/memory.sh`: 2 GiB and 1 GiB round trips under 256 MiB heaps, byte-identical, no OOM, live heap under 64 MiB per process afterwards (measured 13–15 MiB) |
 
-**334 automated tests plus 94 script checks, all passing.** See [LLD](LLD.md) §11 for the
+**423 automated tests plus 126 script checks, all passing.** See [LLD](LLD.md) §11 for the
 test-by-test breakdown.
 
 The contract suite is the strongest evidence that adding persistence changed nothing observable:
-all 39 behaviours are asserted of the in-memory and RocksDB stores alike.
+all 62 behaviours are asserted of the in-memory and RocksDB stores alike.

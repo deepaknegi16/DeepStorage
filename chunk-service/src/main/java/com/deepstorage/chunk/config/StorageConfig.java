@@ -38,7 +38,7 @@ public class StorageConfig {
     }
 
     private static boolean hasData(BlobStore blobs, MetadataStore metadata) {
-        if (!metadata.objectsAfter(null, 1).isEmpty()) {
+        if (!metadata.objectsAfter(null, 1).isEmpty() || !metadata.uploadsAfter(null, 1).isEmpty()) {
             return true;
         }
         try (Stream<String> hashes = blobs.hashes()) {
