@@ -121,7 +121,7 @@ class ObjectControllerTest {
      * Tomcat actually does is asserted against a running server in the end-to-end test instead.
      */
     @ParameterizedTest
-    @ValueSource(strings = {"/objects/trailing/", "/objects/"})
+    @ValueSource(strings = {"/objects/a/../b", "/objects/"})
     @DisplayName("a structurally invalid key is rejected before the storage hop")
     void rejectsInvalidKeys(String path) throws Exception {
         mvc.perform(put(path).contentType(MediaType.APPLICATION_OCTET_STREAM).content("x"))
@@ -151,7 +151,7 @@ class ObjectControllerTest {
     void getDelegatesStreaming() throws Exception {
         mvc.perform(get("/objects/docs/report.bin")).andExpect(status().isOk());
 
-        verify(storage).download(eq("docs/report.bin"), any(), any(), any());
+        verify(storage).download(eq("docs/report.bin"), any(), any(), any(jakarta.servlet.http.HttpServletResponse.class));
     }
 
     @Test
@@ -162,7 +162,7 @@ class ObjectControllerTest {
                         .header("If-Range", "\"sha256:abc\""))
                 .andExpect(status().isOk());
 
-        verify(storage).download(eq("docs/report.bin"), eq("bytes=10-19"), eq("\"sha256:abc\""), any());
+        verify(storage).download(eq("docs/report.bin"), eq("bytes=10-19"), eq("\"sha256:abc\""), any(jakarta.servlet.http.HttpServletResponse.class));
     }
 
     @Test
@@ -171,7 +171,7 @@ class ObjectControllerTest {
         mvc.perform(head("/objects/docs/report.bin")).andExpect(status().isOk());
 
         verify(storage).head(eq("docs/report.bin"), any());
-        verify(storage, never()).download(anyString(), any(), any(), any());
+        verify(storage, never()).download(anyString(), any(), any(), any(jakarta.servlet.http.HttpServletResponse.class));
     }
 
     @Test
@@ -199,7 +199,7 @@ class ObjectControllerTest {
                 .andExpect(jsonPath("$.objects[0].key").value("docs/a.bin"))
                 .andExpect(jsonPath("$.truncated").value(false));
 
-        verify(storage, never()).download(anyString(), any(), any(), any());
+        verify(storage, never()).download(anyString(), any(), any(), any(jakarta.servlet.http.HttpServletResponse.class));
     }
 
     @Test
@@ -219,7 +219,7 @@ class ObjectControllerTest {
         byte[] problem = """
                 {"status":404,"title":"Object not found","detail":"No such object: gone.bin"}""".getBytes();
         doThrow(new UpstreamProblemException(HttpStatus.NOT_FOUND, MediaType.APPLICATION_PROBLEM_JSON, problem))
-                .when(storage).download(eq("gone.bin"), any(), any(), any());
+                .when(storage).download(eq("gone.bin"), any(), any(), any(jakarta.servlet.http.HttpServletResponse.class));
 
         mvc.perform(get("/objects/gone.bin"))
                 .andExpect(status().isNotFound())
@@ -240,7 +240,7 @@ class ObjectControllerTest {
     @DisplayName("an unreachable storage service surfaces as 502")
     void unreachableStorageIsBadGateway() throws Exception {
         doThrow(new org.springframework.web.client.ResourceAccessException("connection refused"))
-                .when(storage).download(eq("k.bin"), any(), any(), any());
+                .when(storage).download(eq("k.bin"), any(), any(), any(jakarta.servlet.http.HttpServletResponse.class));
 
         mvc.perform(get("/objects/k.bin"))
                 .andExpect(status().isBadGateway())
@@ -304,7 +304,7 @@ class ObjectControllerTest {
         mvc.perform(get("/objects/k.bin").param("uploadId", UPLOAD_ID))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.parts[0].partNumber").value(1));
-        verify(storage, never()).download(anyString(), any(), any(), any());
+        verify(storage, never()).download(anyString(), any(), any(), any(jakarta.servlet.http.HttpServletResponse.class));
     }
 
     @Test

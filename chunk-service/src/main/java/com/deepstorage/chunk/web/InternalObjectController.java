@@ -58,11 +58,13 @@ class InternalObjectController {
             @RequestParam String key,
             @RequestHeader(value = InternalHeaders.OBJECT_CONTENT_TYPE, required = false)
             String objectContentType,
+            @RequestHeader(value = InternalHeaders.EXPECTED_SHA256, required = false) String expectedSha256,
+            @RequestHeader(value = InternalHeaders.EXPECTED_MD5, required = false) String expectedMd5,
             HttpServletRequest request) throws IOException {
 
         ObjectKeys.validate(key);
         try (InputStream body = request.getInputStream()) {
-            ObjectMetadata stored = storage.ingest(key, objectContentType, body);
+            ObjectMetadata stored = storage.ingest(key, objectContentType, body, expectedSha256, expectedMd5);
             return ResponseEntity.status(HttpStatus.CREATED).body(stored);
         }
     }
@@ -86,7 +88,7 @@ class InternalObjectController {
             long size = metadata.size();
             // Status and lengths are set before the first byte: once the stream is written the
             // headers are committed.
-            switch (RangeRequest.decide(range, ifRange, metadata.toSummary().etagHeader(), size)) {
+            switch (RangeRequest.decide(range, sameValidator(ifRange, metadata), metadata.toSummary().etagHeader(), size)) {
                 case RangeRequest.Unsatisfiable u -> {
                     response.setStatus(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE.value());
                     response.setHeader(HttpHeaders.CONTENT_RANGE, RangeRequest.Unsatisfiable.contentRange(size));
@@ -134,22 +136,42 @@ class InternalObjectController {
         return ResponseEntity.noContent().build();
     }
 
+    /**
+     * @param startAfter list strictly after this key or common prefix; the previous page's
+     *                   {@code nextStartAfter}
+     * @param delimiter  collapse keys into common prefixes at this string, as S3 does with "/"
+     */
     @GetMapping("/list")
     ListObjectsResponse list(
             @RequestParam(defaultValue = "") String prefix,
-            @RequestParam(defaultValue = "" + DEFAULT_LIST_LIMIT) int limit) {
+            @RequestParam(defaultValue = "" + DEFAULT_LIST_LIMIT) int limit,
+            @RequestParam(required = false) String startAfter,
+            @RequestParam(required = false) String delimiter) {
 
         if (limit <= 0) {
             throw new IllegalArgumentException("limit must be positive, was " + limit);
         }
-        MetadataStore.ListPage page = storage.list(prefix, Math.min(limit, MAX_LIST_LIMIT));
-        return new ListObjectsResponse(prefix, page.objects(), page.truncated());
+        MetadataStore.ListPage page = storage.list(prefix, startAfter, delimiter, Math.min(limit, MAX_LIST_LIMIT));
+        return new ListObjectsResponse(prefix, page.objects(), page.truncated(), page.commonPrefixes(),
+                page.nextStartAfter());
+    }
+
+    /**
+     * An {@code If-Range} carrying the object's S3 ETag names the same version as its native one,
+     * so it is treated as that. S3 clients resuming a download send the ETag they were shown.
+     */
+    private static String sameValidator(String ifRange, ObjectMetadata metadata) {
+        return ifRange != null && ifRange.equals(metadata.toSummary().s3Etag())
+                ? metadata.toSummary().etagHeader() : ifRange;
     }
 
     private static void applyMetadataHeaders(HttpServletResponse response, ObjectMetadata metadata) {
         response.setStatus(HttpStatus.OK.value());
         response.setContentType(metadata.contentType());
         response.setHeader(HttpHeaders.ETAG, metadata.toSummary().etagHeader());
+        if (metadata.md5() != null) {
+            response.setHeader(InternalHeaders.CONTENT_MD5, metadata.md5());
+        }
         response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
         response.setHeader(HttpHeaders.LAST_MODIFIED,
                 java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME

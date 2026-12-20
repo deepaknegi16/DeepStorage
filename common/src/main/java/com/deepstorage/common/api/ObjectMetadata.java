@@ -18,6 +18,9 @@ import java.util.List;
  * @param parts 0 for an object stored by a single upload, otherwise how many parts it was
  *              assembled from. Boxed so that JSON without the field, from a build that predates
  *              multipart uploads, still reads: absent means 0
+ * @param md5   hex MD5 of the whole object, or null: objects stored before MD5 was recorded, and
+ *              objects assembled from a multipart upload, have none. It is what S3 clients
+ *              expect as the ETag of a single upload
  */
 public record ObjectMetadata(
         String key,
@@ -26,7 +29,8 @@ public record ObjectMetadata(
         String contentType,
         Instant createdAt,
         List<String> chunkHashes,
-        Integer parts) {
+        Integer parts,
+        String md5) {
 
     public ObjectMetadata {
         chunkHashes = List.copyOf(chunkHashes);
@@ -38,13 +42,19 @@ public record ObjectMetadata(
         }
     }
 
-    /** An object stored by a single upload. */
+    /** An object stored by a single upload, with no MD5 recorded. */
     public ObjectMetadata(String key, long size, String etag, String contentType, Instant createdAt,
                           List<String> chunkHashes) {
-        this(key, size, etag, contentType, createdAt, chunkHashes, 0);
+        this(key, size, etag, contentType, createdAt, chunkHashes, 0, null);
+    }
+
+    /** An object with no MD5 recorded. */
+    public ObjectMetadata(String key, long size, String etag, String contentType, Instant createdAt,
+                          List<String> chunkHashes, Integer parts) {
+        this(key, size, etag, contentType, createdAt, chunkHashes, parts, null);
     }
 
     public ObjectSummary toSummary() {
-        return new ObjectSummary(key, size, etag, contentType, createdAt, parts);
+        return new ObjectSummary(key, size, etag, contentType, createdAt, parts, md5);
     }
 }

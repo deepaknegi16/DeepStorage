@@ -34,10 +34,19 @@ class ObjectKeysTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"", "/", "docs/", "/docs//report.bin", "//a", "a/./b", "a/../b", "..", "."})
+    @ValueSource(strings = {"", "/", "//", "docs//", "/docs//report.bin", "//a", "a/./b", "a/../b", "..", ".",
+            "./", "a/../"})
     @DisplayName("rejects empty, empty-segment, and dot-segment keys")
     void rejectsStructurallyBadKeys(String captured) {
         assertThrows(InvalidObjectKeyException.class, () -> ObjectKeys.normalize(captured));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"docs/", "/docs/", "a/b/c/", "x/"})
+    @DisplayName("accepts one trailing slash: the folder marker S3 clients create")
+    void acceptsFolderMarkers(String captured) {
+        String key = ObjectKeys.normalize(captured);
+        assertEquals(captured.startsWith("/") ? captured.substring(1) : captured, key);
     }
 
     @Test

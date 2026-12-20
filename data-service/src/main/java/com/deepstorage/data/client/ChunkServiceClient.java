@@ -26,6 +26,11 @@ import java.util.List;
 @Component
 public class ChunkServiceClient {
 
+    /*
+     * Every key travels as a URI variable ("{key}"), never as literal template text. Spring encodes
+     * a literal query value only where it is illegal, so a '+' went through as '+' and Tomcat read
+     * it as a space: "a+b.txt" was stored as "a b.txt". A variable is encoded in full.
+     */
     private static final String OBJECTS = "/internal/objects";
     private static final String UPLOADS = "/internal/uploads";
 
@@ -51,7 +56,26 @@ public class ChunkServiceClient {
      *                      encoding and the length is unknown
      */
     public ObjectMetadata upload(String key, String contentType, long contentLength, InputStream body) {
-        return streamUp(OBJECTS, key, contentType, contentLength, body, ObjectMetadata.class);
+        return upload(key, contentType, contentLength, body, null, null);
+    }
+
+    /**
+     * As {@link #upload(String, String, long, InputStream)}, asking storage to refuse the upload
+     * before it commits unless the body has these digests.
+     *
+     * @param expectedSha256 hex, or null
+     * @param expectedMd5    hex, or null
+     */
+    public ObjectMetadata upload(String key, String contentType, long contentLength, InputStream body,
+                                 String expectedSha256, String expectedMd5) {
+        return streamUp(OBJECTS, key, contentType, contentLength, body, ObjectMetadata.class, headers -> {
+            if (expectedSha256 != null) {
+                headers.set(InternalHeaders.EXPECTED_SHA256, expectedSha256);
+            }
+            if (expectedMd5 != null) {
+                headers.set(InternalHeaders.EXPECTED_MD5, expectedMd5);
+            }
+        });
     }
 
     /**
@@ -61,9 +85,9 @@ public class ChunkServiceClient {
      * @param contentLength the container-reported length, or -1 for a chunked request
      */
     private <T> T streamUp(String path, String key, String contentType, long contentLength, InputStream body,
-                           Class<T> answer) {
+                           Class<T> answer, java.util.function.Consumer<HttpHeaders> extraHeaders) {
         return client.put()
-                .uri(builder -> builder.path(path).queryParam("key", key).build())
+                .uri(builder -> builder.path(path).queryParam("key", "{key}").build(key))
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
                 .headers(headers -> {
                     if (contentType != null && !contentType.isBlank()) {
@@ -76,6 +100,7 @@ public class ChunkServiceClient {
                     if (contentLength >= 0) {
                         headers.setContentLength(contentLength);
                     }
+                    extraHeaders.accept(headers);
                 })
                 // StreamingHttpOutputMessage.Body: hands us the socket's OutputStream with no
                 // message converter in the way, so bytes flow client -> here -> storage without
@@ -86,12 +111,12 @@ public class ChunkServiceClient {
 
     // --- multipart uploads --------------------------------------------------------------------
     // The upload id is 32 hex characters when valid; anything else is passed along for storage to
-    // reject as not found. It is percent-encoded as a path segment either way, so it cannot reach
-    // a different route.
+    // reject as not found. It is a URI variable, encoded as one path segment, so it cannot reach a
+    // different route or be read as template syntax.
 
     public MultipartUpload initiateUpload(String key, String contentType) {
         return client.post()
-                .uri(builder -> builder.path(UPLOADS).queryParam("key", key).build())
+                .uri(builder -> builder.path(UPLOADS).queryParam("key", "{key}").build(key))
                 .headers(headers -> {
                     if (contentType != null && !contentType.isBlank()) {
                         headers.set(InternalHeaders.OBJECT_CONTENT_TYPE, contentType);
@@ -103,8 +128,8 @@ public class ChunkServiceClient {
     /** Streams one part; never buffers it. See {@link #upload} for {@code contentLength}. */
     public UploadedPart uploadPart(String key, String uploadId, int partNumber, long contentLength, InputStream body) {
         return client.put()
-                .uri(builder -> builder.path(UPLOADS).pathSegment(uploadId, "parts", Integer.toString(partNumber))
-                        .queryParam("key", key).build())
+                .uri(builder -> builder.path(UPLOADS).pathSegment("{uploadId}", "parts", Integer.toString(partNumber))
+                        .queryParam("key", "{key}").build(uploadId, key))
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
                 .headers(headers -> {
                     if (contentLength >= 0) {
@@ -117,14 +142,14 @@ public class ChunkServiceClient {
 
     public ListPartsResponse listParts(String key, String uploadId) {
         return client.get()
-                .uri(builder -> builder.path(UPLOADS).pathSegment(uploadId).queryParam("key", key).build())
+                .uri(builder -> builder.path(UPLOADS).pathSegment("{uploadId}").queryParam("key", "{key}").build(uploadId, key))
                 .exchange((request, response) -> requireSuccess(response).bodyTo(ListPartsResponse.class), false);
     }
 
     public ObjectMetadata completeUpload(String key, String uploadId, CompleteMultipartUploadRequest parts) {
         return client.post()
-                .uri(builder -> builder.path(UPLOADS).pathSegment(uploadId, "complete")
-                        .queryParam("key", key).build())
+                .uri(builder -> builder.path(UPLOADS).pathSegment("{uploadId}", "complete")
+                        .queryParam("key", "{key}").build(uploadId, key))
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(parts)
                 .exchange((request, response) -> requireSuccess(response).bodyTo(ObjectMetadata.class), false);
@@ -132,7 +157,7 @@ public class ChunkServiceClient {
 
     public void abortUpload(String key, String uploadId) {
         client.delete()
-                .uri(builder -> builder.path(UPLOADS).pathSegment(uploadId).queryParam("key", key).build())
+                .uri(builder -> builder.path(UPLOADS).pathSegment("{uploadId}").queryParam("key", "{key}").build(uploadId, key))
                 .exchange((request, response) -> requireSuccess(response), false);
     }
 
@@ -154,7 +179,7 @@ public class ChunkServiceClient {
     public void download(String key, String range, String ifRange, HttpServletResponse servletResponse)
             throws IOException {
         client.get()
-                .uri(builder -> builder.path(OBJECTS).queryParam("key", key).build())
+                .uri(builder -> builder.path(OBJECTS).queryParam("key", "{key}").build(key))
                 .headers(headers -> {
                     if (range != null) {
                         headers.set(HttpHeaders.RANGE, range);
@@ -189,7 +214,7 @@ public class ChunkServiceClient {
     /** Copies the object's headers onto {@code servletResponse} without fetching its body. */
     public void head(String key, HttpServletResponse servletResponse) {
         client.head()
-                .uri(builder -> builder.path(OBJECTS).queryParam("key", key).build())
+                .uri(builder -> builder.path(OBJECTS).queryParam("key", "{key}").build(key))
                 .exchange((request, response) -> {
                     requireSuccess(response);
                     copyHeaders(response, servletResponse);
@@ -203,18 +228,83 @@ public class ChunkServiceClient {
 
     public void delete(String key) {
         client.delete()
-                .uri(builder -> builder.path(OBJECTS).queryParam("key", key).build())
+                .uri(builder -> builder.path(OBJECTS).queryParam("key", "{key}").build(key))
                 .exchange((request, response) -> requireSuccess(response), false);
     }
 
     public ListObjectsResponse list(String prefix, int limit) {
+        return list(prefix, limit, null, null);
+    }
+
+    /**
+     * @param startAfter null, or the previous page's {@code nextStartAfter}
+     * @param delimiter  null for a flat listing
+     */
+    public ListObjectsResponse list(String prefix, int limit, String startAfter, String delimiter) {
         return client.get()
-                .uri(builder -> builder.path(OBJECTS + "/list")
-                        .queryParam("prefix", prefix)
-                        .queryParam("limit", limit)
-                        .build())
+                .uri(builder -> {
+                    builder.path(OBJECTS + "/list").queryParam("prefix", "{prefix}").queryParam("limit", limit);
+                    if (startAfter != null) {
+                        builder.queryParam("startAfter", "{startAfter}");
+                    }
+                    if (delimiter != null) {
+                        builder.queryParam("delimiter", "{delimiter}");
+                    }
+                    // Values as URI variables, so they are encoded in full: a prefix holding '&',
+                    // '+' or '{' must reach storage as written.
+                    java.util.Map<String, String> values = new java.util.HashMap<>();
+                    values.put("prefix", prefix);
+                    values.put("startAfter", startAfter);
+                    values.put("delimiter", delimiter);
+                    return builder.build(values);
+                })
                 .exchange((request, response) ->
                         requireSuccess(response).bodyTo(ListObjectsResponse.class), false);
+    }
+
+    /** The storage response's headers for {@code key}, without its body. */
+    public HttpHeaders headers(String key) {
+        return client.head()
+                .uri(builder -> builder.path(OBJECTS).queryParam("key", "{key}").build(key))
+                .exchange((request, response) -> {
+                    requireSuccess(response);
+                    HttpHeaders copy = new HttpHeaders();
+                    copy.putAll(response.getHeaders());
+                    return copy;
+                }, false);
+    }
+
+    /** Receives a successful (or {@code 416}) download while its body is still open. */
+    @FunctionalInterface
+    public interface DownloadHandler {
+        void handle(int status, HttpHeaders headers, InputStream body) throws IOException;
+    }
+
+    /**
+     * Streams the object to {@code handler}, which must finish with the body before returning.
+     * Error statuses other than {@code 416} throw {@link UpstreamProblemException} first.
+     */
+    public void download(String key, String range, String ifRange, DownloadHandler handler) {
+        client.get()
+                .uri(builder -> builder.path(OBJECTS).queryParam("key", "{key}").build(key))
+                .headers(headers -> {
+                    if (range != null) {
+                        headers.set(HttpHeaders.RANGE, range);
+                    }
+                    if (ifRange != null) {
+                        headers.set(HttpHeaders.IF_RANGE, ifRange);
+                    }
+                })
+                .exchange((request, response) -> {
+                    int status = response.getStatusCode().value();
+                    if (status != HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE.value()) {
+                        requireSuccess(response);
+                    }
+                    try (InputStream body = response.getBody()) {
+                        handler.handle(status, response.getHeaders(), body);
+                    }
+                    return null;
+                }, false);
     }
 
     /**

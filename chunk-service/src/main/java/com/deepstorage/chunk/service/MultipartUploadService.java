@@ -106,7 +106,7 @@ public class MultipartUploadService {
         }
         requireUpload(key, uploadId);
         return storage.storeThenCommit(key + " part " + partNumber + " of " + uploadId, in,
-                (size, sha256, chunkHashes) -> {
+                (size, sha256, md5, chunkHashes) -> {
                     PartMetadata part = new PartMetadata(uploadId, partNumber, size, sha256,
                             Instant.now(clock), chunkHashes);
                     return new ObjectStorageService.Committed<>(part.toUploadedPart(), metadata.commitPart(part));

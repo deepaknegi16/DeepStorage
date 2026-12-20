@@ -36,13 +36,17 @@ DeepStorage/
 │       │                         MultipartUploadService, InvalidPartException
 │       └── web/                  InternalObjectController, InternalUploadController,
 │                                 ApiExceptionHandler, ObjectNotFoundException
-├── data-service/                 Spring Boot app, :8080
+├── data-service/                 Spring Boot app, :8080 (and :9000 for S3)
 │   └── com.deepstorage.data
 │       ├── config/               DeepStorageProperties, ChunkServiceClientConfig
 │       ├── client/               ChunkServiceClient, UpstreamProblemException
-│       └── web/                  ObjectController, ApiExceptionHandler
+│       ├── web/                  ObjectController, ApiExceptionHandler
+│       └── s3/                   S3ServerConfig, S3Properties, S3Gateway, SigV4,
+│                                 AwsChunkedInputStream, ChecksumVerifyingInputStream,
+│                                 Checksums, S3Xml, S3Exception, S3StreamException
 └── scripts/
-    ├── e2e.sh                    86 checks against two running services
+    ├── e2e.sh                    89 checks against two running services
+    ├── s3.sh, s3_check.py        49 checks of the S3 API with boto3
     ├── durability.sh             35 checks; restarts and kills chunk-service itself
     └── memory.sh                 5 checks; live heap after 3 GiB through 256 MiB heaps
 ```
@@ -108,7 +112,7 @@ public interface MetadataStore {
 
     Optional<ObjectMetadata> get(String key);            // no pin — for HEAD
     Optional<ObjectMetadata> getAndRetain(String key);   // pins the chunk list, atomically
-    ListPage list(String prefix, int limit);
+    ListPage list(String prefix, String startAfter, String delimiter, int limit);   // §6, Listing
 
     void retain(String hash);                            // pin++ (ingest, per chunk discovered)
     List<String> release(List<String> hashes);           // pin-- per occurrence → orphans
@@ -478,6 +482,16 @@ overlapped with receiving the upload (§8.1).
 The bound is the prefix with its last non-`0xFF` byte incremented; an empty or all-`0xFF` prefix
 has no successor, so the scan runs to the end of the column family.
 
+**Delimiters and `startAfter`** (both stores, asserted by the contract suite). The scan starts at
+the prefix, or just after `startAfter` when that sorts at or after the prefix. With a delimiter,
+a key containing it after the prefix becomes a common prefix: the key up to and including the
+first such delimiter. The scan then **seeks past every key under that folder** (the folder with
+its last byte, or for `TreeMap` its last char, incremented), so a folder of a million objects
+costs one seek. Objects and folders count together against the limit; `nextStartAfter` is the
+last entry returned, and a `startAfter` that a folder is a prefix of skips that whole folder, so a
+page that ends on a folder resumes after it rather than returning it again. This is S3's
+ListObjects model; the S3 gateway's continuation token is just `nextStartAfter`, base64url-encoded.
+
 Keys are UTF-8 and RocksDB's default comparator is bytewise, which for UTF-8 is exactly code-point
 order. That matches `TreeMap`'s ordering for every key in the Basic Multilingual Plane; the two
 differ only for supplementary characters, where Java's `String.compareTo` compares UTF-16
@@ -520,6 +534,11 @@ Upload record (keyed by upload id): `u8` version 1, `utf` key, `utf` contentType
 createdAt, `i64`+`i32` updatedAt. Part record (keyed by upload id and number): `u8` version 1,
 `i64` size, `i64`+`i32` createdAt, `i32` chunk count, 32 B per chunk hash, 32 B etag. Each has its
 own version byte and refuses one it does not know.
+
+**Version 3** appends, after the part count (which may then be 0), a `u8` MD5 flag and the 16-byte
+MD5. The S3 API reports it as the ETag. Each record is written in the oldest version that can hold
+it, but every object ingested by this build has an MD5, so a store written by it needs this build
+or later to read.
 
 The etag trails the chunk list so decoding is a single forward pass with no seeking. Reference
 counts are a big-endian `i64` — eight bytes because a count is the number of chunk *occurrences*,
@@ -566,6 +585,14 @@ try {
     if (!committed) { writes.awaitQuietly(); unwind(key, retained); }
 }
 ```
+
+The code above has since become `storeThenCommit`, shared with multipart parts (§8.7), and it
+keeps a third digest, the object's MD5, beside the two SHA-256s. `ingest` may also be given the
+SHA-256 and MD5 the client declared (`X-DeepStorage-Expected-SHA256` / `-MD5` on the internal PUT,
+which is how the S3 gateway enforces `x-amz-content-sha256` and `Content-MD5`). The committer
+compares them once every blob is durable and **before** `commit`; a mismatch throws
+`DigestMismatchException` (`400`, with `algorithm`), the upload unwinds like any other failure, and
+the previous version of the key is untouched.
 
 **Pipelined blob writes (`BlobWrites`).** For each chunk, on the upload thread:
 
@@ -950,7 +977,9 @@ and an `e2e.sh` section comparing ranges through both services against `dd` slic
 ### 9.3 Key validation — `ObjectKeys`
 
 Rejects: empty; over 1024 UTF-8 **bytes** (not chars); control characters (`< 0x20`,
-`0x7F–0x9F`); empty segments (`//`, trailing `/`); `.` and `..` segments.
+`0x7F–0x9F`); empty segments (`//`, or more than one trailing `/`); `.` and `..` segments. **One
+trailing `/` is allowed**: `photos/` is a folder marker, the empty object S3 clients create for a
+folder.
 
 **What actually happens for path-based keys.** The servlet container normalises the request path
 before any application code runs, and its rules are the ones that apply. Measured on Tomcat
@@ -962,7 +991,7 @@ before any application code runs, and its rules are the ones that apply. Measure
 | `/objects/a%2Fb` | **400** — Tomcat rejects the encoded slash |
 | `/objects/a/./b` | **201**, stored as `a/b` — normalised away |
 | `/objects/a/../b` | **201**, stored as `b` — resolved away |
-| `/objects/trailing/` | **400** — reaches `ObjectKeys` and is rejected |
+| `/objects/trailing/` | **201** — a folder marker, key `trailing/` (was 400 before the S3 API) |
 
 So the dot-segment rules never fire for path keys. They still matter: they guard the internal
 hop, where the key is a query parameter and no normalisation applies (verified — chunk-service
@@ -992,7 +1021,86 @@ edge and inside. Error bodies are small by construction, so buffering them is sa
 
 ---
 
+### 9.6 S3-compatible API — `S3Gateway`
+
+**Topology.** `S3ServerConfig` adds a second Tomcat connector (default port 9000) and registers
+`S3Gateway`, a `OncePerRequestFilter` at the highest precedence. A request whose local port is the
+S3 connector's (read per request from the connector, so port 0 works in tests) is handled entirely
+by the gateway and never reaches Spring MVC; any other request passes straight through. The extra
+connector gets none of `server.tomcat.*`, so `maxSwallowSize = -1` is set on it explicitly: an
+error answered mid-upload must reach the client rather than reset the connection.
+
+**Addressing.** Virtual-hosted when the `Host` header starts with `<bucket>.`, path style
+otherwise. The path is percent-decoded once (a `+` stays a plus) and a trailing slash is kept as
+part of the key. The bucket is the whole store, so S3 key `k` is native key `k`.
+
+**SigV4 (`SigV4`).** Every request is verified before anything else. The canonical request is
+rebuilt from what arrived: method; the path with each segment decoded and re-encoded once (S3
+neither double-encodes nor normalises); the query decoded, re-encoded and sorted, with bare names
+given empty values; the signed headers with values trimmed, inner spaces collapsed and repeats
+comma-joined; the `SignedHeaders` list; and `x-amz-content-sha256` verbatim. The signing key is the
+HMAC chain over date, the region the client signed for, `s3`, `aws4_request`; signatures are
+compared in constant time. Required: `host` signed, `x-amz-content-sha256` present, the credential
+date equal to `x-amz-date`'s, and that date within `max-clock-skew` (15 minutes). Refused with a
+reason: anonymous, SigV2, presigned URLs. Verified against AWS's published S3 examples
+(`SigV4Test`).
+
+**What the body promised, enforced as it streams.** No upload body is buffered.
+
+| Promise | Where it is checked |
+|---|---|
+| `x-amz-content-sha256: <hex>` | chunk-service, before commit (`X-DeepStorage-Expected-SHA256`) |
+| `Content-MD5` | chunk-service, before commit (`X-DeepStorage-Expected-MD5`) |
+| `UNSIGNED-PAYLOAD` | nothing to check |
+| `STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]` | `AwsChunkedInputStream`: each chunk's signature, chained from the request's, then the trailer's |
+| `STREAMING-UNSIGNED-PAYLOAD-TRAILER` | `AwsChunkedInputStream`: the checksum trailer |
+| `x-amz-checksum-<crc32\|crc32c\|crc64nvme\|sha1\|sha256>` header | `ChecksumVerifyingInputStream` |
+| `x-amz-decoded-content-length` | `AwsChunkedInputStream`, against the bytes decoded |
+
+The gateway-side checks all run **before the stream reports its end**, and a failure throws an
+`S3StreamException` instead. That aborts the storage hop mid-body, so chunk-service sees a
+truncated request, unwinds, and commits nothing. One more step is needed for this to hold: such
+uploads go to chunk-service **without a declared length**. With a length, chunk-service would
+read the last byte, reach end of stream and commit before the gateway's final check, such as
+the last chunk's signature or the trailer, had run. Verified on the real stack: a byte flipped
+in the last signed chunk is refused with nothing stored, although every byte had reached storage
+(`scripts/s3.sh`).
+
+**Operations.** ListBuckets; HeadBucket; GetBucketLocation; GetBucketVersioning (empty, so
+unversioned); ListObjects v1 (`marker`/`NextMarker`) and v2 (`continuation-token`, `start-after`,
+`KeyCount`), with `delimiter`, `max-keys` up to 1000, and `encoding-type=url` form-encoding keys
+and prefixes the way the SDKs decode them; PutObject; GetObject with `Range`; HeadObject;
+DeleteObject (missing is success); DeleteObjects (body bounded at 4 MiB, its hash, `Content-MD5`
+and checksum verified before any key is deleted, parsed with DTDs and external entities off).
+Everything else is `501 NotImplemented`, notably **CopyObject**: it is a PUT with an empty body
+and an `x-amz-copy-source` header, and treating it as a PutObject would replace the target with
+zero bytes.
+
+**ETags and conditionals.** The S3 ETag is `"<md5>"` when recorded, else the native ETag without
+`sha256:` (64 hex, or `-N` for multipart), so no client mistakes it for an MD5. chunk-service sends
+the MD5 as `X-DeepStorage-Content-MD5` and accepts it in `If-Range`. `If-Match`, `If-None-Match`,
+`If-Modified-Since` and `If-Unmodified-Since` are evaluated in RFC 9110's order against a HEAD.
+For a ranged GET the range is then pinned to the checked version with `If-Range`, and a `200` in
+reply (the object changed in between) becomes `412`. That keeps a resumed download from splicing a
+range of a new object onto the old one.
+
+**Errors.** S3's XML `<Error>` with S3's codes, plus `x-amz-request-id` on every response:
+`NoSuchKey` from a storage 404, `BadDigest` / `XAmzContentSHA256Mismatch` from a digest mismatch,
+`KeyTooLongError` / `InvalidArgument` for a bad key, `ServiceUnavailable` (503) when storage is
+unreachable, `InternalError` otherwise. Only 500 and 503 are logged with a stack trace; refusals,
+`501`s included, are expected traffic.
+
+**Tests:** `SigV4Test` (AWS examples), `AwsChunkedInputStreamTest` (AWS's streaming example,
+trailers, every failure before end of stream), `ChecksumsTest` (check values), `S3GatewayTest`
+(routing, translation, conditionals, XXE), and `scripts/s3.sh` with boto3.
+
 ## 10. Streaming transport
+
+**Keys travel as URI variables.** Every key on the storage hop is `queryParam("key", "{key}")` with
+the key as a variable, never literal template text. Spring encodes literal template text only where
+a character is illegal, so a `+` went through unencoded and Tomcat decoded it as a space:
+`PUT /objects/a+b.txt` stored `a b.txt`, a bug present since Milestone 1 that S3 clients, which use
+`+` freely, would hit at once. A variable is encoded in full (`keysAreEncodedStrictly`).
 
 The single most failure-prone part of the design, so each choice is explicit.
 
@@ -1047,27 +1155,32 @@ clearer and free of the converter's length quirk.
 
 | Suite | Count | What it pins |
 |---|---|---|
-| `ObjectKeysTest` | 21 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
+| `ObjectKeysTest` | 28 | Leading-slash strip, dot/empty segments, control chars, UTF-8 byte cap, Unicode pass-through |
 | `FixedSizeChunkerTest` | 21 | Boundary determinism across read granularities (the `readNBytes` guard), empty stream, buffer reuse, reassembly |
 | `ContentDefinedChunkerTest` | 17 | Frozen boundaries, edit locality against fixed chunking, bounds, mean size, read-granularity independence, zeros dedup |
 | `FileSystemBlobStoreTest` | 19 | Fan-out path, stage/sync/publish/discard, `size`, quarantine kept outside the swept tree, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
-| `MetadataStoreContractTest` | 62 **× 2 stores** | **Overwrite orphan set**, `isCommitted` ignoring pins, paging committed chunks and objects, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant; multipart: committed part references, replacement, atomic completion and its refusals, conditional abort, a 16-thread invariant over objects and parts — asserted of the in-memory *and* RocksDB implementations |
+| `MetadataStoreContractTest` | 69 **× 2 stores** | **Overwrite orphan set**, `isCommitted` ignoring pins, paging committed chunks and objects, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant; multipart: committed part references, replacement, atomic completion and its refusals, conditional abort, a 16-thread invariant over objects and parts; delimiter listing, folders counted once and skipped by seek, paging past a folder — asserted of the in-memory *and* RocksDB implementations |
 | `RocksDbMetadataStoreTest.Persistence` | 14 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock; **an upload and its parts survive a restart and complete after it**; a durable abort; parts scoped to their upload; malformed ids absent |
-| `MetadataCodecTest` | 32 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records; version 2 multipart objects, **single-upload objects still version 1 byte for byte**, upload and part records |
+| `MetadataCodecTest` | 35 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records; version 2 multipart objects, **single-upload objects still version 1 byte for byte**, upload and part records; version 3 with an MD5, the oldest sufficient version chosen |
 | `RangeRequestTest` | 32 | RFC 9110 single ranges, suffixes, clamping, saturation, unsatisfiable cases, ignored forms, `If-Range` strong comparison |
 | `IntegrityScrubberTest` | 7 | Healthy, missing with affected objects, corrupt then repaired, pinned-only not expected, paging, disabled, throttle |
 | `MultipartUploadServiceTest` | 21 | Real chunker + blob store + KV: out-of-order round trip, the composite ETag, parts durable before completion, retry replacement, unlisted parts and replaced objects reclaimed, dedup across parts, stale/missing/out-of-order refusals leaving the upload intact, both ETag forms, part-number bounds, uploads bound to their key, abort keeping shared blobs, **a part racing an abort unwinding to nothing**, ranges across part boundaries, idle expiry sparing active uploads, paging |
 | `OrphanSweeperTest` | 9 | Keeps a multipart upload's part blobs with no object in the store, reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
-| `ObjectStorageServiceTest` | 37 | Real chunker + blob store + KV together: round trip, **pipelined writes: commit waits for durability, a failed fsync or an abort unwinds cleanly, repeats staged once, in-flight bounded**, the same under content-defined chunking incl. ranges at every variable boundary and an edited copy adding ≤3 blobs, dangling-reference verdict, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep |
+| `ObjectStorageServiceTest` | 40 | Real chunker + blob store + KV together: round trip, **pipelined writes: commit waits for durability, a failed fsync or an abort unwinds cleanly, repeats staged once, in-flight bounded**, the same under content-defined chunking incl. ranges at every variable boundary and an edited copy adding ≤3 blobs, dangling-reference verdict, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep; the MD5 recorded, declared digests accepted, and a mismatch unwound with the old version intact |
 | `StoreLayoutTest` | 10 | New-store defaults, an unrecorded store with data staying fixed, adopting a recorded layout, **refusing a different one with the record unchanged**, a deliberate change, an unreadable record refused |
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
 | `ApiExceptionHandlerTest` (both services) | 2 + 3 | A failure after the response is committed is rethrown so the connection aborts |
 | `InternalUploadControllerIntegrationTest` | 4 | Real HTTP under content-defined chunking: a full cycle in both framings with `If-Range` on the multipart ETag, `404` for unknown/wrong-key/malformed ids, `400` naming the part, abort reclaiming blobs |
-| `InternalObjectControllerIntegrationTest` | 15 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range`, a corrupt chunk aborting the download, the scrub endpoint |
+| `InternalObjectControllerIntegrationTest` | 17 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range`, a corrupt chunk aborting the download, the scrub endpoint, a folder-marker key, the S3 gateway's storage contract |
 | `ObjectControllerTest` | 23 | Routing, key capture, HEAD not downloading, route precedence, error forwarding, `Range`/`If-Range` passed through; each multipart route, a part without `partNumber` refused, form-encoded parts refused |
-| `ChunkServiceClientTest` | 9 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range`; multipart paths and bodies, the upload id confined to its segment, JSON without `parts` reading as a single upload |
-| **Total automated** | **423** | |
-| `scripts/e2e.sh` | 86 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload, a scrub finding unread damage; a multipart upload end to end, its ETag recomputed independently, and an abort |
+| `ChunkServiceClientTest` | 11 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range`; multipart paths and bodies, the upload id confined to its segment, JSON without `parts` reading as a single upload; keys and listing parameters encoded in full |
+| `SigV4Test` | 8 | **AWS's published S3 examples** (GET with a range, PUT with `$` sent raw or encoded and a signed `Date`, a bare `?lifecycle`, an unordered query), tampering, another secret or key, clock skew, anonymous/SigV2/presigned refused, canonical encoding |
+| `AwsChunkedInputStreamTest` | 7 | **AWS's streaming example** (seed and three chunk signatures), a bad signature on the last data or final chunk, altered data, length and truncation, unsigned and signed trailers |
+| `ChecksumsTest` | 4 | CRC32, CRC32C, CRC64/NVME, SHA-1, SHA-256 against check values; a wrong header checksum failing at end of stream |
+| `S3GatewayTest` | 18 | Port routing, anonymous refused, ListBuckets, path vs virtual-hosted, digests passed down, bodies checked here sent without a length, CopyObject and multipart `501`, missing delete succeeding, error translation, the S3 ETag on GET, both list versions with url encoding and tokens, DeleteObjects and its hash check, XXE refused, conditionals and the pinned resumed range |
+| **Total automated** | **491** | |
+| `scripts/s3.sh` | 49 checks | boto3 against both live services: everything the S3 API supports, every payload mode, refused bodies leaving nothing stored, both list versions paged with and without folders, the `501`s |
+| `scripts/e2e.sh` | 89 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload, a scrub finding unread damage; a multipart upload end to end, its ETag recomputed independently, and an abort |
 | `scripts/memory.sh` | 5 checks | Both services under `-Xmx256m`: 3 GiB of round trips byte-identical, no OOM, live heap under 64 MiB |
 | `scripts/durability.sh` | 35 checks | Restarts chunk-service; asserts recovery, a multipart upload resumed across the restart, and that an unset `chunking` adopts the recorded layout while a different one is refused; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |
 
@@ -1160,7 +1273,13 @@ not reach.
 | `server.port` | `8080` | |
 | `deepstorage.chunk-service.base-url` | `http://localhost:8081` | Trailing slash trimmed |
 | `deepstorage.chunk-service.connect-timeout` | `5s` | TCP connect only — **no read timeout by design** (§10) |
-| `server.tomcat.max-swallow-size` | `-1` | |
+| `server.tomcat.max-swallow-size` | `-1` | The S3 connector sets the same itself (§9.6) |
+| `deepstorage.s3.enabled` | `false` | Serve the S3 API; requires the key pair, or startup fails |
+| `deepstorage.s3.access-key` / `secret-key` | none | The single SigV4 credential |
+| `deepstorage.s3.port` | `9000` | The S3 connector; `0` picks a free port |
+| `deepstorage.s3.bucket` | `deepstorage` | Validated against S3 naming rules |
+| `deepstorage.s3.region` | `us-east-1` | What GetBucketLocation reports; signatures use whatever region the client signed for |
+| `deepstorage.s3.max-clock-skew` | `15m` | |
 
 Boot 4 note: HTTP client properties are `spring.http.clients.*` (**plural**); the Boot 3.5
 singular `spring.http.client.*` no longer exists. Not used here — the client is built in code.

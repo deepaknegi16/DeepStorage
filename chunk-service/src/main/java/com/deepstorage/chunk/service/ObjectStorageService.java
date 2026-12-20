@@ -83,14 +83,36 @@ public class ObjectStorageService {
      * this upload wrote.
      */
     public ObjectMetadata ingest(String key, String contentType, InputStream in) throws IOException {
-        return storeThenCommit(key, in, (size, sha256, chunkHashes) -> {
+        return ingest(key, contentType, in, null, null);
+    }
+
+    /**
+     * As {@link #ingest(String, String, InputStream)}, refusing the upload unless its bytes have
+     * the digests the client declared. The check is made once every blob is written and before the
+     * commit, so a mismatch unwinds like any other failed upload and the key is untouched.
+     *
+     * @param expectedSha256 hex, or null for no check
+     * @param expectedMd5    hex, or null for no check
+     * @throws DigestMismatchException if either digest differs
+     */
+    public ObjectMetadata ingest(String key, String contentType, InputStream in,
+                                 String expectedSha256, String expectedMd5) throws IOException {
+        return storeThenCommit(key, in, (size, sha256, md5, chunkHashes) -> {
+            if (expectedSha256 != null && !expectedSha256.equalsIgnoreCase(sha256)) {
+                throw new DigestMismatchException("sha256", expectedSha256, sha256);
+            }
+            if (expectedMd5 != null && !expectedMd5.equalsIgnoreCase(md5)) {
+                throw new DigestMismatchException("md5", expectedMd5, md5);
+            }
             ObjectMetadata stored = new ObjectMetadata(
                     key,
                     size,
                     sha256,
                     contentType == null || contentType.isBlank() ? DEFAULT_CONTENT_TYPE : contentType,
                     Instant.now(clock),
-                    chunkHashes);
+                    chunkHashes,
+                    0,
+                    md5);
             return new Committed<>(stored, metadata.commit(stored));
         });
     }
@@ -106,8 +128,9 @@ public class ObjectStorageService {
          * reports. If it throws, it must have changed nothing: the pins are then released.
          *
          * @param sha256 hex SHA-256 of the whole stream
+         * @param md5    hex MD5 of the whole stream
          */
-        Committed<T> commit(long size, String sha256, List<String> chunkHashes);
+        Committed<T> commit(long size, String sha256, String md5, List<String> chunkHashes);
     }
 
     /** @param orphans hashes the commit orphaned, which are unlinked before returning */
@@ -130,6 +153,7 @@ public class ObjectStorageService {
         // Both digests are locals. A shared MessageDigest field would be mutated by every
         // concurrent upload at once and produce hashes belonging to no object in particular.
         MessageDigest objectDigest = newSha256();
+        MessageDigest objectMd5 = newMd5();
         MessageDigest chunkDigest = newSha256();
         HexFormat hex = HexFormat.of();
 
@@ -139,6 +163,7 @@ public class ObjectStorageService {
         try {
             long size = chunker.chunk(in, (buf, off, len) -> {
                 objectDigest.update(buf, off, len);
+                objectMd5.update(buf, off, len);
                 // digest() resets the instance, so the next chunk starts clean.
                 chunkDigest.update(buf, off, len);
                 String hash = hex.formatHex(chunkDigest.digest());
@@ -150,7 +175,8 @@ public class ObjectStorageService {
             // Every blob durable and in place before the commit, so a 201 never outlives its data.
             writes.awaitAll();
 
-            Committed<T> result = committer.commit(size, hex.formatHex(objectDigest.digest()), List.copyOf(retained));
+            Committed<T> result = committer.commit(size, hex.formatHex(objectDigest.digest()),
+                    hex.formatHex(objectMd5.digest()), List.copyOf(retained));
             committed = true;
             unlinkOrphans(result.orphans());
             log.debug("Stored {} ({} bytes, {} chunks, {} new blobs)", label, size, retained.size(), writes.written);
@@ -281,6 +307,10 @@ public class ObjectStorageService {
 
     public MetadataStore.ListPage list(String prefix, int limit) {
         return metadata.list(prefix, limit);
+    }
+
+    public MetadataStore.ListPage list(String prefix, String startAfter, String delimiter, int limit) {
+        return metadata.list(prefix, startAfter, delimiter, limit);
     }
 
     /** @return false if the key did not exist */
@@ -428,6 +458,15 @@ public class ObjectStorageService {
             copied += n;
         }
         return copied;
+    }
+
+    /** For the S3 ETag only: S3 clients check a single upload's ETag against its MD5. */
+    private static MessageDigest newMd5() {
+        try {
+            return MessageDigest.getInstance("MD5");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("MD5 is required by every Java platform", e);
+        }
     }
 
     private static MessageDigest newSha256() {

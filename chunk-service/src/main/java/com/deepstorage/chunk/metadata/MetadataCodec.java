@@ -42,14 +42,18 @@ import java.util.List;
  *   i32   chunk count
  *   32B   chunk hash, raw          x chunk count, in order
  *   32B   etag, raw
- *   i32   part count               (version 2 only)
+ *   i32   part count               (versions 2 and 3)
+ *   u8    has MD5, 0 or 1          (version 3 only)
+ *   16B   MD5, raw                 (version 3, when present)
  * </pre>
  *
  * <p>The etag trails the chunk list so that decoding is a single forward pass with no seeking.
  *
- * <p>Version 2 adds the part count of an object assembled from a multipart upload. It is written
- * only for such objects; every other object is still written as version 1, byte for byte as
- * before, so a store that never completes a multipart upload stays readable by older builds.
+ * <p>Version 2 adds the part count of an object assembled from a multipart upload; version 3 adds
+ * the object's MD5, which the S3 API reports as its ETag. Each record is written in the oldest
+ * version that can hold it: an object with an MD5 needs version 3, a multipart object without one
+ * version 2, anything else version 1. Every object stored by this build has an MD5, so a store
+ * written by it needs this build or a later one to read.
  *
  * <h2>Upload record layout</h2>
  * Keyed by the upload id, which is therefore not repeated in the value.
@@ -86,6 +90,11 @@ final class MetadataCodec {
     /** The object layout with a trailing part count; see the class comment. */
     static final byte VERSION_MULTIPART = 2;
 
+    /** The object layout with a part count and an optional MD5; see the class comment. */
+    static final byte VERSION_MD5 = 3;
+
+    private static final int MD5_BYTES = 16;
+
     static final byte UPLOAD_VERSION = 1;
     static final byte PART_VERSION = 1;
 
@@ -109,7 +118,9 @@ final class MetadataCodec {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(64 + metadata.chunkHashes().size() * HASH_BYTES);
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             boolean multipart = metadata.parts() > 0;
-            out.writeByte(multipart ? VERSION_MULTIPART : VERSION);
+            boolean hasMd5 = metadata.md5() != null;
+            byte version = hasMd5 ? VERSION_MD5 : multipart ? VERSION_MULTIPART : VERSION;
+            out.writeByte(version);
             out.writeUTF(metadata.key());
             out.writeLong(metadata.size());
             out.writeUTF(metadata.contentType());
@@ -120,8 +131,12 @@ final class MetadataCodec {
                 out.write(hashToBytes(hash));
             }
             out.write(hashToBytes(metadata.etag()));
-            if (multipart) {
+            if (version >= VERSION_MULTIPART) {
                 out.writeInt(metadata.parts());
+            }
+            if (version == VERSION_MD5) {
+                out.writeByte(1);
+                out.write(md5ToBytes(metadata.md5()));
             }
         } catch (IOException e) {
             throw new UncheckedIOException("Encoding metadata for " + metadata.key() + " failed", e);
@@ -132,12 +147,12 @@ final class MetadataCodec {
     static ObjectMetadata decodeObject(byte[] value) {
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(value))) {
             byte version = in.readByte();
-            if (version != VERSION && version != VERSION_MULTIPART) {
+            if (version != VERSION && version != VERSION_MULTIPART && version != VERSION_MD5) {
                 // Refuse rather than guess. A store written by a newer build is not something
                 // this one can interpret, and a partial read would surface later as a corrupt
                 // chunk list pointing at blobs that do not exist.
                 throw new IllegalStateException("Unsupported metadata record version " + version
-                        + "; this build reads " + VERSION + " and " + VERSION_MULTIPART);
+                        + "; this build reads " + VERSION + " to " + VERSION_MD5);
             }
             String key = in.readUTF();
             long size = in.readLong();
@@ -150,13 +165,25 @@ final class MetadataCodec {
             List<String> chunkHashes = readHashes(in, chunkCount);
             String etag = readHash(in);
             int parts = 0;
-            if (version == VERSION_MULTIPART) {
+            if (version >= VERSION_MULTIPART) {
                 parts = in.readInt();
-                if (parts <= 0) {
+                // Version 2 exists only to carry a part count; version 3 may carry 0.
+                if (parts < 0 || (version == VERSION_MULTIPART && parts == 0)) {
                     throw new IllegalStateException("Corrupt metadata record for " + key + ": part count " + parts);
                 }
             }
-            return new ObjectMetadata(key, size, etag, contentType, createdAt, chunkHashes, parts);
+            String md5 = null;
+            if (version == VERSION_MD5) {
+                byte hasMd5 = in.readByte();
+                if (hasMd5 == 1) {
+                    byte[] raw = new byte[MD5_BYTES];
+                    in.readFully(raw);
+                    md5 = HEX.formatHex(raw);
+                } else if (hasMd5 != 0) {
+                    throw new IllegalStateException("Corrupt metadata record for " + key + ": MD5 flag " + hasMd5);
+                }
+            }
+            return new ObjectMetadata(key, size, etag, contentType, createdAt, chunkHashes, parts, md5);
         } catch (IOException e) {
             throw new UncheckedIOException("Decoding a metadata record failed", e);
         }
@@ -273,6 +300,14 @@ final class MetadataCodec {
         if (raw.length != HASH_BYTES) {
             throw new IllegalArgumentException(
                     "Expected a " + HASH_BYTES + "-byte SHA-256 hash, got " + raw.length + " bytes: " + hex);
+        }
+        return raw;
+    }
+
+    private static byte[] md5ToBytes(String hex) {
+        byte[] raw = HEX.parseHex(hex);
+        if (raw.length != MD5_BYTES) {
+            throw new IllegalArgumentException("Expected a " + MD5_BYTES + "-byte MD5, got " + raw.length + " bytes: " + hex);
         }
         return raw;
     }

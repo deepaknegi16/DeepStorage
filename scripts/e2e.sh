@@ -122,7 +122,8 @@ check "GET of a missing key is 404"          "$(code "$EDGE/objects/missing.bin"
 check "404 is problem+json"                  "$(curl -sS -o /dev/null -w '%{content_type}' "$EDGE/objects/missing.bin")" "application/problem+json"
 check "DELETE of a missing key is 404"        "$(code -X DELETE "$EDGE/objects/missing.bin")" 404
 check "a form-encoded upload is refused"     "$(code -X PUT -d 'a=b' "$EDGE/objects/form.bin")" 415
-check "a trailing-slash key is refused"      "$(code -X PUT --data-binary x -H 'Content-Type: application/octet-stream' "$EDGE/objects/trailing/")" 400
+check "a trailing-slash key is a folder marker" "$(code -X PUT --data-binary x -H 'Content-Type: application/octet-stream' "$EDGE/objects/trailing/")" 201
+check "a key with '+' keeps its plus"        "$(curl -sS -X PUT --data-binary x -H 'Content-Type: application/octet-stream' "$EDGE/objects/plus+sign.txt" | python3 -c 'import sys,json;print(json.load(sys.stdin)["key"])')" "plus+sign.txt"
 
 section "servlet-container URI handling"
 # Asserted against a real server because the container normalises the path before any
@@ -225,7 +226,7 @@ else
 fi
 
 section "delete reclaims every blob"
-for k in docs/report.bin docs/report-chunked.bin copies/again.bin zeros.bin empty.txt dots/b; do
+for k in docs/report.bin docs/report-chunked.bin copies/again.bin zeros.bin empty.txt dots/b trailing/ plus+sign.txt; do
   check "DELETE $k" "$(code -X DELETE "$EDGE/objects/$k")" 204
 done
 checkblobs "every blob is reclaimed once the last reference goes" 0

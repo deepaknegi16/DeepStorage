@@ -10,7 +10,51 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### Multipart upload — `pending` · 2026-12-20
+### S3-compatible API, first slice — `pending` · 2026-12-20
+
+Roadmap item 9, first slice: enough for S3 tools to browse, upload, download and delete.
+
+- data-service serves S3 on a port of its own (`deepstorage.s3.enabled`, port 9000), through a
+  filter that owns every request on that port. S3 puts buckets at the URL root, where they would
+  collide with `/objects`. One bucket (`deepstorage`), which is the whole store, so objects are
+  shared with the native API both ways.
+- SigV4 on every request, verified against AWS's published S3 examples; clock skew bounded at
+  15 minutes; anonymous, SigV2 and presigned requests refused with a reason.
+- ListBuckets, HeadBucket, GetBucketLocation, GetBucketVersioning; ListObjects v1 and v2 with
+  `delimiter` folders, paging and `encoding-type=url`; Put/Get/Head/Delete object with ranges and
+  `If-Match`/`If-None-Match`/`If-(Un)Modified-Since`; DeleteObjects. Everything else is `501`, so
+  CopyObject (a PUT with an empty body) is never mistaken for a PutObject that would empty the target.
+- Every integrity promise a request makes is kept without buffering the body. A hex payload hash
+  and `Content-MD5` are checked by chunk-service before it commits. `aws-chunked` signatures (signed,
+  signed-trailer, unsigned-trailer) and `x-amz-checksum-*` (CRC32, CRC32C, CRC64/NVME, SHA-1,
+  SHA-256) are checked as the body streams, and fail before it ends. Those uploads go to storage
+  without a length, so storage cannot reach end of stream, and commit, before the last check.
+- A resumed ranged download is pinned to the version its `If-Match` checked, so a replacement in
+  between is a `412`, never a range of a different object spliced onto the old one.
+- Storage: objects record an MD5 (object record version 3), S3's ETag. Objects stored before have
+  none and show their SHA-256 form. Listing gains `startAfter` and `delimiter`, with each folder
+  skipped by one seek. Keys may end in one `/` (S3's folder markers).
+- Not done: multipart over S3 (clients must disable it or raise their threshold), CopyObject,
+  more buckets or credentials, user metadata, presigned URLs, TLS.
+- Verified: 491 automated tests (+68: 37 in the new S3 package, 7 contract cases × 2 stores, +3
+  codec, +3 service, +2 HTTP integration, +7 key validation, +2 client); `scripts/s3.sh` 49/49 with
+  boto3, twice, against a content-defined and a fixed store, including a flipped byte in a signed
+  chunk refused with nothing stored although every byte had reached storage; `e2e.sh` 89/89 twice;
+  `durability.sh` 35/35; `memory.sh` 5/5; 1 GiB through S3 with data-service at `-Xmx128m`,
+  byte-identical, 15 MiB live heap after.
+- Not verified: S3 Browser itself, which runs only on Windows. Checked with boto3, the AWS SDK.
+
+### Fix: a `+` in a key was stored as a space — `pending` · 2026-12-20
+
+- `PUT /objects/a+b.txt` stored the key `a b.txt`, since Milestone 1. The storage client put the
+  key into the internal query string as literal URI-template text, which Spring encodes only where
+  a character is illegal, so the `+` went through unencoded and Tomcat decoded it as a space.
+- Every key, and every upload id, now travels as a URI variable, which is encoded in full. Found
+  while writing the S3 gateway, since S3 clients use `+` in file names freely; confirmed against
+  the previous build before fixing. Covered by `keysAreEncodedStrictly` and checks in `e2e.sh` and
+  `s3.sh`.
+
+### Multipart upload — `fe209ca` · 2026-12-20
 
 Roadmap item 6.
 
@@ -272,9 +316,11 @@ Roadmap item 1.
 
 Ordered by what they protect. A correctness defect comes before every feature.
 
-1. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
+1. **The rest of the S3 surface** (item 9), moved ahead of items 7 and 8 by choice on 2026-12-20.
+   Multipart over S3 first, since S3 tools use it for every large file: it can reuse the native
+   multipart implementation, with S3's XML and an MD5 composite ETag. Then CopyObject (rename and
+   move), user metadata, presigned URLs.
+2. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
    replication.
-2. **Replication** (item 8). Turns the scrub's "missing, report only" and the read path's
+3. **Replication** (item 8). Turns the scrub's "missing, report only" and the read path's
    "corrupt, quarantine until re-upload" into automatic repair from a good copy.
-3. **S3-compatible surface** (item 9). Multipart is already S3-shaped (`?uploads`, `?uploadId`,
-   `partNumber`, the `-N` ETag), so this is mostly bucket routing and the XML bodies.

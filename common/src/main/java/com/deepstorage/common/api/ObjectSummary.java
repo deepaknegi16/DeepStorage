@@ -13,6 +13,7 @@ import java.time.Instant;
  *              {@code parts} is 0, otherwise the SHA-256 over its parts' raw digests
  * @param parts 0 for an object stored by a single upload, otherwise its multipart part count.
  *              Boxed so that JSON without the field still reads: absent means 0
+ * @param md5   hex MD5 of the whole object, or null when none is recorded
  */
 public record ObjectSummary(
         String key,
@@ -20,7 +21,8 @@ public record ObjectSummary(
         String etag,
         String contentType,
         Instant createdAt,
-        Integer parts) {
+        Integer parts,
+        String md5) {
 
     public ObjectSummary {
         if (parts == null) {
@@ -28,9 +30,14 @@ public record ObjectSummary(
         }
     }
 
-    /** An object stored by a single upload. */
+    /** An object stored by a single upload, with no MD5 recorded. */
     public ObjectSummary(String key, long size, String etag, String contentType, Instant createdAt) {
-        this(key, size, etag, contentType, createdAt, 0);
+        this(key, size, etag, contentType, createdAt, 0, null);
+    }
+
+    /** An object with no MD5 recorded. */
+    public ObjectSummary(String key, long size, String etag, String contentType, Instant createdAt, Integer parts) {
+        this(key, size, etag, contentType, createdAt, parts, null);
     }
 
     /**
@@ -40,5 +47,18 @@ public record ObjectSummary(
      */
     public String etagHeader() {
         return "\"sha256:" + etag + (parts > 0 ? "-" + parts : "") + "\"";
+    }
+
+    /**
+     * The ETag as the S3 API presents it: {@code "<md5>"} when an MD5 is recorded, which is what S3
+     * clients check a single upload against. Otherwise the SHA-256 form without its prefix,
+     * {@code "<hex>"} or {@code "<hex>-<parts>"}: 64 hex characters, so no client mistakes it for
+     * an MD5 and checks it against the bytes.
+     */
+    public String s3Etag() {
+        if (md5 != null) {
+            return "\"" + md5 + "\"";
+        }
+        return "\"" + etag + (parts > 0 ? "-" + parts : "") + "\"";
     }
 }

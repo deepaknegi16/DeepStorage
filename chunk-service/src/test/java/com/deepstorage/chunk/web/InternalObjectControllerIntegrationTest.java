@@ -337,10 +337,45 @@ class InternalObjectControllerIntegrationTest {
     @Test
     @DisplayName("a structurally invalid key is rejected with 400 rather than stored")
     void invalidKeyRejected() throws Exception {
-        for (String bad : List.of("", "a/../b", "a//b", "trailing/")) {
+        for (String bad : List.of("", "a/../b", "a//b", "trailing//")) {
             assertEquals(400, putFixedLength(bad, new byte[8], "application/octet-stream").statusCode(),
                     "should reject key: " + bad);
         }
+    }
+
+    @Test
+    @DisplayName("the S3 gateway's contract: MD5 header, If-Range on the MD5 ETag, declared digests, delimiter listing")
+    void s3GatewayContract() throws Exception {
+        byte[] content = random(2 * CHUNK + 3, 51);
+        String md5 = HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(content));
+        assertEquals(201, putFixedLength("s3c/dir/a.bin", content, null).statusCode());
+
+        HttpResponse<byte[]> head = head("s3c/dir/a.bin");
+        assertEquals(md5, head.headers().firstValue("X-DeepStorage-Content-MD5").orElseThrow());
+        HttpResponse<byte[]> range = http.send(HttpRequest.newBuilder(uri("", "s3c/dir/a.bin"))
+                .header("Range", "bytes=0-9").header("If-Range", "\"" + md5 + "\"").GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(206, range.statusCode(), "the S3 ETag names the same version as the native one");
+
+        HttpResponse<String> refused = http.send(HttpRequest.newBuilder(uri("", "s3c/dir/b.bin"))
+                .header("Content-Type", "application/octet-stream")
+                .header("X-DeepStorage-Expected-SHA256", "0".repeat(64))
+                .PUT(HttpRequest.BodyPublishers.ofByteArray(content)).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(400, refused.statusCode());
+        assertTrue(refused.body().contains("\"algorithm\":\"sha256\""), refused.body());
+        assertEquals(404, head("s3c/dir/b.bin").statusCode(), "a refused upload is not stored");
+
+        HttpResponse<String> listing = list("?prefix=s3c/&delimiter=/&limit=10");
+        assertTrue(listing.body().contains("\"commonPrefixes\":[\"s3c/dir/\"]"), listing.body());
+        deleteAll("s3c/dir/a.bin");
+    }
+
+    @Test
+    @DisplayName("a key with one trailing slash is a folder marker, stored like any other key")
+    void folderMarker() throws Exception {
+        assertEquals(201, putFixedLength("albums/2026/", new byte[0], "application/x-directory").statusCode());
+        assertEquals(200, head("albums/2026/").statusCode());
+        assertEquals(204, delete("albums/2026/").statusCode());
     }
 
     private static void assertArrayEqualsWithDigest(byte[] expected, byte[] actual) throws Exception {

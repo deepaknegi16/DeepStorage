@@ -103,7 +103,7 @@ class ChunkServiceClientTest {
     @Test
     @DisplayName("initiate POSTs with the object's content type in its own header")
     void initiate() {
-        server.expect(requestTo("http://chunk/internal/uploads?key=a/b%20c.mp4"))
+        server.expect(requestTo("http://chunk/internal/uploads?key=a%2Fb%20c.mp4"))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(header("X-DeepStorage-Object-Content-Type", "video/mp4"))
                 .andRespond(withStatus(HttpStatus.CREATED).header(HttpHeaders.CONTENT_TYPE, JSON).body(
@@ -184,6 +184,33 @@ class ChunkServiceClientTest {
 
         client.abortUpload("k.bin", ID);
 
+        server.verify();
+    }
+
+    @Test
+    @DisplayName("keys are encoded in full: a '+' reaches storage as a plus, not a space")
+    void keysAreEncodedStrictly() {
+        server.expect(requestTo("http://chunk/internal/objects?key=a%2Bb%20%26c%3D%7B1%7D.txt"))
+                .andExpect(method(HttpMethod.DELETE))
+                .andRespond(withStatus(HttpStatus.NO_CONTENT));
+
+        client.delete("a+b &c={1}.txt");
+
+        server.verify();
+    }
+
+    @Test
+    @DisplayName("listing parameters are encoded in full, and absent ones are not sent")
+    void listParameters() {
+        server.expect(requestTo("http://chunk/internal/objects/list?prefix=a%2Bb%2F&limit=5&startAfter=a%2Bb%2Fx&delimiter=%2F"))
+                .andRespond(withStatus(HttpStatus.OK).header(HttpHeaders.CONTENT_TYPE, JSON)
+                        .body("{\"prefix\":\"a+b/\",\"objects\":[],\"truncated\":false,\"commonPrefixes\":[\"a+b/c/\"]}"));
+        server.expect(requestTo("http://chunk/internal/objects/list?prefix=&limit=1"))
+                .andRespond(withStatus(HttpStatus.OK).header(HttpHeaders.CONTENT_TYPE, JSON)
+                        .body("{\"prefix\":\"\",\"objects\":[],\"truncated\":false}"));
+
+        assertEquals(java.util.List.of("a+b/c/"), client.list("a+b/", 5, "a+b/x", "/").commonPrefixes());
+        assertEquals(java.util.List.of(), client.list("", 1).commonPrefixes(), "absent from an older build: empty");
         server.verify();
     }
 }

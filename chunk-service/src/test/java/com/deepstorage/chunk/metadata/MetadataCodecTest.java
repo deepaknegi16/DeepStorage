@@ -262,4 +262,40 @@ class MetadataCodecTest {
         assertThrows(IllegalStateException.class, () -> MetadataCodec.decodeUpload("id", upload));
         assertThrows(IllegalStateException.class, () -> MetadataCodec.decodePart("id", 1, part));
     }
+
+    // --- MD5 (version 3) ------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("an object with an MD5 round-trips as version 3")
+    void roundTripsMd5() throws Exception {
+        ObjectMetadata original = new ObjectMetadata("k", 3, hash("e"), "text/plain", Instant.EPOCH,
+                List.of(hash("A")), 0, "900150983cd24fb0d6963f7d28e17f72");
+
+        byte[] encoded = MetadataCodec.encodeObject(original);
+
+        assertEquals(MetadataCodec.VERSION_MD5, encoded[0]);
+        assertEquals(original, MetadataCodec.decodeObject(encoded));
+    }
+
+    @Test
+    @DisplayName("each record takes the oldest version that can hold it")
+    void oldestSufficientVersion() throws Exception {
+        assertEquals(MetadataCodec.VERSION, MetadataCodec.encodeObject(
+                new ObjectMetadata("k", 1, hash("e"), "x/y", Instant.EPOCH, List.of()))[0]);
+        assertEquals(MetadataCodec.VERSION_MULTIPART, MetadataCodec.encodeObject(
+                new ObjectMetadata("k", 1, hash("e"), "x/y", Instant.EPOCH, List.of(), 2))[0]);
+        assertEquals(MetadataCodec.VERSION_MD5, MetadataCodec.encodeObject(
+                new ObjectMetadata("k", 1, hash("e"), "x/y", Instant.EPOCH, List.of(), 2, "00".repeat(16)))[0]);
+    }
+
+    @Test
+    @DisplayName("a version 3 record with a bad MD5 flag, or a malformed MD5 to write, is refused")
+    void refusesBadMd5() throws Exception {
+        byte[] encoded = MetadataCodec.encodeObject(new ObjectMetadata("k", 1, hash("e"), "x/y", Instant.EPOCH,
+                List.of(), 0, "00".repeat(16)));
+        encoded[encoded.length - 17] = 7;
+        assertThrows(IllegalStateException.class, () -> MetadataCodec.decodeObject(encoded));
+        assertThrows(IllegalArgumentException.class, () -> MetadataCodec.encodeObject(
+                new ObjectMetadata("k", 1, hash("e"), "x/y", Instant.EPOCH, List.of(), 0, "abcd")));
+    }
 }

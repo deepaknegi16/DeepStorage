@@ -13,6 +13,19 @@ public final class InternalHeaders {
      */
     public static final String OBJECT_CONTENT_TYPE = "X-DeepStorage-Object-Content-Type";
 
+    /**
+     * On upload: hex SHA-256 the body must have, or the upload is refused before it commits. Lets
+     * the S3 gateway enforce {@code x-amz-content-sha256} without buffering: only chunk-service
+     * sees the whole stream before deciding to commit.
+     */
+    public static final String EXPECTED_SHA256 = "X-DeepStorage-Expected-SHA256";
+
+    /** On upload: hex MD5 the body must have ({@code Content-MD5}, decoded). As above. */
+    public static final String EXPECTED_MD5 = "X-DeepStorage-Expected-MD5";
+
+    /** On download and HEAD: the object's hex MD5, when one is recorded. */
+    public static final String CONTENT_MD5 = "X-DeepStorage-Content-MD5";
+
     private InternalHeaders() {
     }
 }

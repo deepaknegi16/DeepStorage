@@ -10,8 +10,10 @@ import java.nio.charset.StandardCharsets;
  * yields a <em>leading slash</em> ({@code /objects/docs/a.bin} &rarr; {@code "/docs/a.bin"}),
  * so every inbound key goes through {@link #normalize(String)} before anything else touches it.
  *
- * <p>Rejected: empty keys, {@code .} and {@code ..} segments, empty segments (a {@code //} run
- * or a trailing slash), control characters, and keys over {@value #MAX_KEY_BYTES} UTF-8 bytes.
+ * <p>Rejected: empty keys, {@code .} and {@code ..} segments, empty segments (a {@code //} run,
+ * a leading slash after normalisation, or more than one trailing slash), control characters, and
+ * keys over {@value #MAX_KEY_BYTES} UTF-8 bytes. A single trailing slash is allowed: it is how S3
+ * clients represent a folder.
  * Path traversal cannot reach the filesystem in any case &mdash; blobs are addressed by hash,
  * never by key &mdash; but a key that normalises to something other than itself would break the
  * KV store's identity, so it is refused rather than silently rewritten.
@@ -64,8 +66,11 @@ public final class ObjectKeys {
                                 .formatted((int) c, i));
             }
         }
-        // -1 keeps trailing empty segments, so "a/" and "a//b" are both caught here.
-        for (String segment : key.split("/", -1)) {
+        // One trailing slash is allowed: "photos/" is a folder marker, the zero-byte object S3
+        // clients create for an empty folder. Any other empty segment is refused; -1 keeps
+        // trailing empty segments, so "a//" and "a//b" are both caught here.
+        String body = key.endsWith("/") ? key.substring(0, key.length() - 1) : key;
+        for (String segment : body.split("/", -1)) {
             if (segment.isEmpty()) {
                 throw new InvalidObjectKeyException("key must not contain an empty path segment: " + key);
             }

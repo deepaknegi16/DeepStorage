@@ -10,7 +10,7 @@ its metadata, list by prefix, delete it and have unreferenced chunks reclaimed.
 
 | Module | Port | Responsibility |
 |---|---|---|
-| `data-service` | 8080 | Public API. Validates, streams the body through, forwards errors. Stateless. |
+| `data-service` | 8080, 9000 | Public API: the native one on 8080 and, when enabled, the S3-compatible one on 9000. Validates, streams the body through, forwards errors. Stateless. |
 | `chunk-service` | 8081 | Chunking, blob storage, and the persistent metadata KV (RocksDB). The only process that touches disk. |
 | `common` | — | The wire DTOs and key validation both share. |
 
@@ -57,7 +57,8 @@ java -jar data-service/target/data-service-*.jar
 | `POST` | `/objects/{key}?uploadId=` | Completes: JSON `{"parts":[{"partNumber":1,"etag":"…"},…]}`, ascending. `201` + `ObjectSummary` |
 | `DELETE` | `/objects/{key}?uploadId=` | Aborts: discards the upload and its parts. `204` |
 
-Keys may contain `/`. The `ETag` is the SHA-256 of the whole object, as `"sha256:<hex>"`, except
+Keys may contain `/`, and may end with one: `photos/` is a folder marker, the empty object S3
+clients create for a folder. The `ETag` is the SHA-256 of the whole object, as `"sha256:<hex>"`, except
 for an object assembled from a multipart upload (see below). Errors are RFC 9457 problem
 documents, forwarded from storage unchanged.
 
@@ -102,6 +103,43 @@ curl -sS -X POST -H 'Content-Type: application/json' --data-binary @parts.json \
   `deepstorage.multipart.expire-after` (7 days), then are aborted automatically.
 - An upload id is found only under the key it was started for; anything else is `404`.
 
+## S3-compatible API
+
+data-service can also speak S3, on a port of its own, so S3 tools (S3 Browser, Cyberduck, rclone,
+the AWS CLI and SDKs) can use the store. It is one bucket, and the bucket is the whole store: an
+object uploaded through S3 is the same object under `/objects/`, and the reverse.
+
+```bash
+java -jar data-service/target/data-service-*.jar --deepstorage.s3.enabled=true \
+     --deepstorage.s3.access-key=mykey --deepstorage.s3.secret-key=mysecret
+```
+
+In the client: endpoint `http://<host>:9000`, the key pair above, bucket `deepstorage`, region
+`us-east-1`. Path-style addressing (`/deepstorage/key`) always works; virtual-hosted style
+(`deepstorage.<host>`) works when that name resolves to the server.
+
+| Supported | Notes |
+|---|---|
+| ListBuckets, HeadBucket, GetBucketLocation, GetBucketVersioning | Versioning is always off |
+| ListObjects (v1) and ListObjectsV2 | `prefix`, `delimiter` (folders), `max-keys` up to 1000, paging, `encoding-type=url` |
+| PutObject | Signed or unsigned payloads, `aws-chunked` streaming bodies, `Content-MD5` and `x-amz-checksum-*` all verified before the object is stored |
+| GetObject, HeadObject | Ranges, `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` |
+| DeleteObject, DeleteObjects | Deleting a missing key succeeds, as in S3 |
+
+- **Authentication** is AWS Signature Version 4, checked on every request, with requests more than
+  15 minutes from the server's clock refused. SigV2 and presigned URLs are refused.
+- **ETags** are the MD5 of the object, as S3 clients expect, for anything uploaded from this
+  version on. Objects stored earlier have no MD5 and show their SHA-256 instead (64 hex
+  characters, so no client mistakes it for an MD5). Multipart objects show `"<hex>-N"`.
+- **Not implemented, answered `501 NotImplemented`:** multipart upload over S3, CopyObject (so
+  rename and move), ACLs, tagging, versions, presigned URLs, and every other bucket configuration
+  API. **In the client's settings, turn multipart uploads off or raise the multipart threshold above
+  your largest file**, or files over the client's default threshold fail to upload. Objects
+  are not limited in size.
+- User metadata (`x-amz-meta-*`) and `Content-Encoding` are not stored.
+- Plain HTTP only, like the rest of the service: put TLS in front if the network is not trusted,
+  because SigV4 protects requests from tampering, not from being read.
+
 ## Configuration
 
 | Property | Default | |
@@ -121,6 +159,12 @@ curl -sS -X POST -H 'Content-Type: application/json' --data-binary @parts.json \
 | `deepstorage.multipart.expire-after` | `7d` | chunk-service: abort an upload once no part has been stored for this long |
 | `deepstorage.multipart.reap-interval` / `reap-initial-delay` | `1h` / `10m` | chunk-service: delay between expiry passes, and before the first |
 | `deepstorage.chunk-service.base-url` | `http://localhost:8081` | data-service |
+| `deepstorage.s3.enabled` | `false` | data-service: serve the S3-compatible API; needs the key pair |
+| `deepstorage.s3.access-key` / `secret-key` | none | data-service: the one credential S3 requests are signed with |
+| `deepstorage.s3.port` | `9000` | data-service: the S3 API's own port |
+| `deepstorage.s3.bucket` | `deepstorage` | data-service: the single bucket's name |
+| `deepstorage.s3.region` | `us-east-1` | data-service: what GetBucketLocation reports |
+| `deepstorage.s3.max-clock-skew` | `15m` | data-service: how far a request's signing time may be from the server's clock |
 | `server.tomcat.threads.max` | `32` (chunk-service) | One chunk-size buffer per in-flight upload thread, so worst-case upload buffers are `threads.max × chunk-size` |
 
 ### Store layout
@@ -141,8 +185,9 @@ and `chunk-size` in `<root>/layout.properties` when it is created, and every sta
 ## Verifying
 
 ```bash
-./mvnw verify                      # 423 unit, slice, and integration tests
-scripts/e2e.sh                     # 86 checks against two running services
+./mvnw verify                      # 491 unit, slice, and integration tests
+scripts/e2e.sh                     # 89 checks against two running services
+scripts/s3.sh                      # 49 checks of the S3 API with boto3, the AWS SDK for Python
 scripts/durability.sh              # 35 checks: metadata, the store layout and a multipart upload survive a restart; a kill -9 mid-upload is swept clean
 scripts/memory.sh                  # 5 checks: 3 GiB through 256 MiB heaps leaves < 64 MiB live heap
 ```
@@ -151,6 +196,10 @@ scripts/memory.sh                  # 5 checks: 3 GiB through 256 MiB heaps leave
 process itself; data-service must already be up. The sharp check in it is not that the objects
 come back but that the *reference counts* do — if counts were lost and rebuilt as 1, deleting one
 of two objects sharing a chunk would unlink a blob the other still needs.
+
+`scripts/s3.sh` needs data-service started with the S3 API on (`--deepstorage.s3.enabled=true
+--deepstorage.s3.access-key=testkey --deepstorage.s3.secret-key=testsecret`), and installs boto3
+into a virtualenv under `$TMPDIR` on first use, which needs network access.
 
 `scripts/e2e.sh` counts blobs at fixed 4 MiB offsets, so start chunk-service on a fresh root
 with `--deepstorage.storage.chunking=fixed`; it refuses to run against a content-defined store.

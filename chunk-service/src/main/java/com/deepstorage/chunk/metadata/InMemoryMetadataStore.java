@@ -75,30 +75,67 @@ public final class InMemoryMetadataStore implements MetadataStore {
     }
 
     @Override
-    public ListPage list(String prefix, int limit) {
+    public ListPage list(String prefix, String startAfter, String delimiter, int limit) {
         if (limit <= 0) {
             return new ListPage(List.of(), false);
         }
+        boolean grouping = delimiter != null && !delimiter.isEmpty();
+        boolean after = startAfter != null && !startAfter.isEmpty() && startAfter.compareTo(prefix) >= 0;
         lock.readLock().lock();
         try {
             List<ObjectSummary> page = new ArrayList<>();
+            List<String> prefixes = new ArrayList<>();
+            String last = null;
             boolean truncated = false;
-            // tailMap starts the scan at the first key that could match, so the cost is
-            // proportional to the matches, not to the size of the store.
-            for (ObjectMetadata metadata : objects.tailMap(prefix, true).values()) {
-                if (!metadata.key().startsWith(prefix)) {
-                    break;   // ordered map: the first miss means no later key can match either
+            // Seeks rather than a single iterator, so a folder is skipped in one step. Starting at
+            // the prefix (or just after startAfter) keeps the cost proportional to the page.
+            Map.Entry<String, ObjectMetadata> entry = after ? objects.higherEntry(startAfter) : objects.ceilingEntry(prefix);
+            while (entry != null && entry.getKey().startsWith(prefix)) {
+                String key = entry.getKey();
+                String folder = grouping ? commonPrefix(key, prefix, delimiter) : null;
+                if (folder != null && after && startAfter.startsWith(folder)) {
+                    entry = firstEntryNotUnder(folder);   // a folder an earlier page already returned
+                    continue;
                 }
-                if (page.size() == limit) {
+                if (page.size() + prefixes.size() == limit) {
                     truncated = true;
                     break;
                 }
-                page.add(metadata.toSummary());
+                if (folder != null) {
+                    prefixes.add(folder);
+                    last = folder;
+                    entry = firstEntryNotUnder(folder);
+                } else {
+                    page.add(entry.getValue().toSummary());
+                    last = key;
+                    entry = objects.higherEntry(key);
+                }
             }
-            return new ListPage(page, truncated);
+            return new ListPage(page, truncated, prefixes, truncated ? last : null);
         } finally {
             lock.readLock().unlock();
         }
+    }
+
+    /** The key up to and including the first delimiter after the prefix, or null if it has none. */
+    static String commonPrefix(String key, String prefix, String delimiter) {
+        int at = key.indexOf(delimiter, prefix.length());
+        return at < 0 ? null : key.substring(0, at + delimiter.length());
+    }
+
+    /** The first entry whose key does not start with {@code folder}. */
+    private Map.Entry<String, ObjectMetadata> firstEntryNotUnder(String folder) {
+        char lastChar = folder.charAt(folder.length() - 1);
+        if (lastChar != Character.MAX_VALUE) {
+            // In String order, every key starting with folder sorts below folder with its last
+            // char incremented, and every key that does not, at or above it.
+            return objects.ceilingEntry(folder.substring(0, folder.length() - 1) + (char) (lastChar + 1));
+        }
+        Map.Entry<String, ObjectMetadata> entry = objects.higherEntry(folder);
+        while (entry != null && entry.getKey().startsWith(folder)) {
+            entry = objects.higherEntry(entry.getKey());
+        }
+        return entry;
     }
 
     @Override

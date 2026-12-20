@@ -65,10 +65,21 @@ import java.util.function.Predicate;
  */
 public interface MetadataStore {
 
-    /** @param truncated true when the listing stopped at {@code limit} and more keys match */
-    record ListPage(List<ObjectSummary> objects, boolean truncated) {
+    /**
+     * @param truncated      true when the listing stopped at {@code limit} and more entries match
+     * @param commonPrefixes with a delimiter, the folders found, each counted once against the limit
+     * @param nextStartAfter when truncated, the last key or common prefix returned, to pass as
+     *                       {@code startAfter} for the next page; null otherwise
+     */
+    record ListPage(List<ObjectSummary> objects, boolean truncated, List<String> commonPrefixes,
+                    String nextStartAfter) {
         public ListPage {
             objects = List.copyOf(objects);
+            commonPrefixes = List.copyOf(commonPrefixes);
+        }
+
+        public ListPage(List<ObjectSummary> objects, boolean truncated) {
+            this(objects, truncated, List.of(), null);
         }
     }
 
@@ -95,7 +106,25 @@ public interface MetadataStore {
      */
     Optional<ObjectMetadata> getAndRetain(String key);
 
-    ListPage list(String prefix, int limit);
+    default ListPage list(String prefix, int limit) {
+        return list(prefix, null, null, limit);
+    }
+
+    /**
+     * Up to {@code limit} entries under {@code prefix}, in key order, starting strictly after
+     * {@code startAfter} when it is given.
+     *
+     * <p>With a non-empty {@code delimiter}, every key that contains it after the prefix is
+     * collapsed into one common prefix: the prefix plus the key up to and including the first such
+     * delimiter. That is S3's folder view. Each common prefix counts once against {@code limit},
+     * and the keys under it are skipped with a seek, not read, so a folder of a million objects
+     * costs one entry. A {@code startAfter} that a common prefix is a prefix of skips that whole
+     * folder, which is what makes {@link ListPage#nextStartAfter} work when a page ends on one.
+     *
+     * @param startAfter null or empty to start at the prefix
+     * @param delimiter  null or empty for a flat listing
+     */
+    ListPage list(String prefix, String startAfter, String delimiter, int limit);
 
     /**
      * Whether a committed object or stored part references {@code hash}; pins do not count. A committed hash's

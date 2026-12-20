@@ -840,6 +840,49 @@ class ObjectStorageServiceTest {
         }
     }
 
+    @Test
+    @DisplayName("an upload records the MD5 of its bytes, which the S3 API reports as its ETag")
+    void recordsMd5() throws Exception {
+        byte[] content = random(3 * CHUNK + 5);
+
+        ObjectMetadata stored = put("md5.bin", content);
+
+        String md5 = HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(content));
+        assertEquals(md5, stored.md5());
+        assertEquals(md5, service.head("md5.bin").orElseThrow().md5());
+        assertEquals("\"" + md5 + "\"", stored.toSummary().s3Etag());
+    }
+
+    @Test
+    @DisplayName("declared digests that match are accepted")
+    void matchingDigestsAccepted() throws Exception {
+        byte[] content = random(2 * CHUNK);
+        String md5 = HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(content));
+
+        service.ingest("ok.bin", null, new ByteArrayInputStream(content), sha256Hex(content).toUpperCase(), md5);
+
+        assertArrayEquals(content, get("ok.bin"));
+    }
+
+    @Test
+    @DisplayName("a declared digest that does not match refuses the upload and leaves nothing behind")
+    void mismatchedDigestUnwinds() throws Exception {
+        byte[] old = random(CHUNK + 1);
+        put("k.bin", old);
+        long blobsBefore = blobCount();
+        byte[] content = random(3 * CHUNK);
+
+        DigestMismatchException sha = assertThrows(DigestMismatchException.class, () ->
+                service.ingest("k.bin", null, new ByteArrayInputStream(content), "0".repeat(64), null));
+        DigestMismatchException md5 = assertThrows(DigestMismatchException.class, () ->
+                service.ingest("k.bin", null, new ByteArrayInputStream(content), null, "0".repeat(32)));
+
+        assertEquals("sha256", sha.algorithm());
+        assertEquals("md5", md5.algorithm());
+        assertArrayEquals(old, get("k.bin"), "the previous version is untouched");
+        assertEquals(blobsBefore, blobCount(), "the refused upload's blobs are reclaimed");
+    }
+
     @FunctionalInterface
     private interface ThrowingRunnable {
         void run() throws Exception;
@@ -873,7 +916,9 @@ class ObjectStorageServiceTest {
 
         @Override public Optional<ObjectMetadata> get(String key) { return delegate.get(key); }
         @Override public Optional<ObjectMetadata> getAndRetain(String key) { return delegate.getAndRetain(key); }
-        @Override public ListPage list(String prefix, int limit) { return delegate.list(prefix, limit); }
+        @Override public ListPage list(String prefix, String startAfter, String delimiter, int limit) {
+            return delegate.list(prefix, startAfter, delimiter, limit);
+        }
         @Override public boolean isReferenced(String hash) { return delegate.isReferenced(hash); }
         @Override public boolean isCommitted(String hash) { return delegate.isCommitted(hash); }
         @Override public List<String> committedChunksAfter(String after, int limit) {

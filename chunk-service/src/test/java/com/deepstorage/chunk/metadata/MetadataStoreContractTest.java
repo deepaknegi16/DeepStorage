@@ -857,6 +857,100 @@ abstract class MetadataStoreContractTest {
     }
 
     @Nested
+    @DisplayName("listing with a delimiter and startAfter")
+    class DelimitedListing {
+
+        @BeforeEach
+        void seed() {
+            for (String key : List.of("a.txt", "docs/", "docs/a.txt", "docs/b.txt", "docs/sub/c.txt",
+                    "docs/sub/deep/d.txt", "docs0/e.txt", "photos/1.jpg", "photos/2.jpg", "z.txt")) {
+                ingest(key, h(key));
+            }
+        }
+
+        private List<String> keys(ListPage page) {
+            return page.objects().stream().map(ObjectSummary::key).toList();
+        }
+
+        @Test
+        @DisplayName("the root splits into objects and folders, each folder once")
+        void rootFolders() {
+            ListPage page = store.list("", null, "/", 100);
+
+            assertEquals(List.of("a.txt", "z.txt"), keys(page));
+            assertEquals(List.of("docs/", "docs0/", "photos/"), page.commonPrefixes());
+            assertFalse(page.truncated());
+            assertNull(page.nextStartAfter());
+        }
+
+        @Test
+        @DisplayName("under a prefix, the folder marker itself is an object and subfolders collapse")
+        void insideAFolder() {
+            ListPage page = store.list("docs/", null, "/", 100);
+
+            assertEquals(List.of("docs/", "docs/a.txt", "docs/b.txt"), keys(page));
+            assertEquals(List.of("docs/sub/"), page.commonPrefixes());
+        }
+
+        @Test
+        @DisplayName("objects and folders count together against the limit, and paging resumes after either")
+        void pagesAcrossFolders() {
+            List<String> seen = new ArrayList<>();
+            String after = null;
+            ListPage page;
+            int pages = 0;
+            do {
+                page = store.list("", after, "/", 2);
+                seen.addAll(keys(page));
+                seen.addAll(page.commonPrefixes());
+                after = page.nextStartAfter();
+                pages++;
+            } while (page.truncated());
+
+            assertEquals(3, pages);
+            assertEquals(List.of("a.txt", "docs/", "docs0/", "photos/", "z.txt"),
+                    seen.stream().sorted().toList(), "every entry exactly once");
+        }
+
+        @Test
+        @DisplayName("a page that ends on a folder says so, and the next page skips that whole folder")
+        void endsOnAFolder() {
+            ListPage first = store.list("", null, "/", 2);
+            assertEquals("docs/", first.nextStartAfter());
+            assertTrue(first.truncated());
+
+            ListPage second = store.list("", first.nextStartAfter(), "/", 100);
+            assertEquals(List.of("docs0/", "photos/"), second.commonPrefixes());
+            assertEquals(List.of("z.txt"), keys(second));
+        }
+
+        @Test
+        @DisplayName("startAfter without a delimiter is strictly after, and a start before the prefix starts at it")
+        void flatStartAfter() {
+            assertEquals(List.of("docs/b.txt", "docs/sub/c.txt", "docs/sub/deep/d.txt"),
+                    keys(store.list("docs/", "docs/a.txt", null, 100)));
+            assertEquals(List.of("photos/1.jpg", "photos/2.jpg"), keys(store.list("photos/", "a", null, 100)));
+            assertEquals(List.of(), keys(store.list("photos/", "zzz", null, 100)));
+        }
+
+        @Test
+        @DisplayName("a multi-character delimiter works, and an empty one means flat")
+        void otherDelimiters() {
+            ListPage page = store.list("docs/", null, "/deep/", 100);
+            assertEquals(List.of("docs/sub/deep/"), page.commonPrefixes());
+            assertEquals(6, store.list("docs", null, "", 100).objects().size(), "docs0/ matches the prefix too");
+        }
+
+        @Test
+        @DisplayName("an exact fit is not truncated")
+        void exactFit() {
+            ListPage page = store.list("photos/", null, "/", 2);
+            assertFalse(page.truncated());
+            assertNull(page.nextStartAfter());
+        }
+    }
+
+    @Nested
     @DisplayName("concurrency")
     class Concurrency {
 

@@ -201,11 +201,14 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
     }
 
     @Override
-    public ListPage list(String prefix, int limit) {
+    public ListPage list(String prefix, String startAfter, String delimiter, int limit) {
         if (limit <= 0) {
             return new ListPage(List.of(), false);
         }
+        boolean grouping = delimiter != null && !delimiter.isEmpty();
         byte[] prefixBytes = MetadataCodec.encodeKey(prefix);
+        byte[] afterBytes = startAfter == null || startAfter.isEmpty() ? null : MetadataCodec.encodeKey(startAfter);
+        boolean after = afterBytes != null && Arrays.compareUnsigned(afterBytes, prefixBytes) >= 0;
         lock.readLock().lock();
         // An upper bound lets RocksDB stop the scan itself instead of us reading past the range.
         try (Slice upperBound = successorSlice(prefixBytes);
@@ -214,23 +217,57 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
              RocksIterator it = db.newIterator(objectsCf, options)) {
 
             List<ObjectSummary> page = new ArrayList<>();
+            List<String> prefixes = new ArrayList<>();
+            String last = null;
             boolean truncated = false;
-            for (it.seek(prefixBytes); it.isValid(); it.next()) {
-                if (!startsWith(it.key(), prefixBytes)) {
+            it.seek(after ? afterBytes : prefixBytes);
+            if (after && it.isValid() && Arrays.equals(it.key(), afterBytes)) {
+                it.next();   // strictly after
+            }
+            while (it.isValid()) {
+                byte[] keyBytes = it.key();
+                if (!startsWith(keyBytes, prefixBytes)) {
                     break;   // ordered scan: the first miss means no later key can match
                 }
-                if (page.size() == limit) {
+                String key = MetadataCodec.decodeKey(keyBytes);
+                String folder = grouping ? InMemoryMetadataStore.commonPrefix(key, prefix, delimiter) : null;
+                if (folder != null && after && startAfter.startsWith(folder)) {
+                    seekPast(it, folder);   // a folder an earlier page already returned
+                    continue;
+                }
+                if (page.size() + prefixes.size() == limit) {
                     truncated = true;
                     break;
                 }
-                page.add(MetadataCodec.decodeObject(it.value()).toSummary());
+                if (folder != null) {
+                    prefixes.add(folder);
+                    last = folder;
+                    seekPast(it, folder);
+                } else {
+                    page.add(MetadataCodec.decodeObject(it.value()).toSummary());
+                    last = key;
+                    it.next();
+                }
             }
             it.status();
-            return new ListPage(page, truncated);
+            return new ListPage(page, truncated, prefixes, truncated ? last : null);
         } catch (RocksDBException e) {
             throw new MetadataStoreException("Listing keys under '" + prefix + "' failed", e);
         } finally {
             lock.readLock().unlock();
+        }
+    }
+
+    /** Moves {@code it} to the first key that does not start with {@code folder}: one seek. */
+    private static void seekPast(RocksIterator it, String folder) {
+        byte[] bytes = MetadataCodec.encodeKey(folder);
+        try (Slice successor = successorSlice(bytes)) {
+            if (successor == null) {
+                it.seekToLast();   // all 0xFF: nothing sorts after the folder's keys
+                it.next();
+            } else {
+                it.seek(successor.data());
+            }
         }
     }
 

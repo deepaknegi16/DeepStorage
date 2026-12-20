@@ -71,6 +71,16 @@ restart. Completion moves the parts' references to the object in one atomic writ
 ETag is the SHA-256 over its parts' digests, marked `-<parts>`; uploads idle for 7 days are
 aborted. Closes roadmap item 6.
 
+### Added since: S3-compatible API
+
+data-service can serve a minimal S3 API on a port of its own (9000), so S3 tools can use the store.
+One bucket, which is the whole store, shared with the native API. SigV4 authentication on every
+request; ListBuckets, ListObjects v1/v2 with folders and paging, Put/Get/Head/Delete object,
+DeleteObjects, ranges and conditional requests. Every integrity promise a request makes about its
+body (a signed payload hash, `aws-chunked` signatures, `Content-MD5`, a CRC) is enforced before the
+object is committed, without buffering it. Objects now record an MD5 for S3's ETag. Multipart over
+S3 and CopyObject are not implemented and say so with `501`. The first slice of roadmap item 9.
+
 ---
 
 ## 2. System context
@@ -98,7 +108,7 @@ replaced, or sharded without the API being rewritten around it.
 
 ## 3. Components
 
-### 3.1 data-service (`:8080`)
+### 3.1 data-service (`:8080`, and `:9000` for S3)
 
 The public API, and **nothing else**. It holds no state and never touches disk.
 
@@ -110,6 +120,11 @@ The public API, and **nothing else**. It holds no state and never touches disk.
 - Forwards storage errors verbatim, so a 404 means the same thing at the edge as inside.
 
 Because it is stateless, it scales horizontally without coordination.
+
+When enabled, a second Tomcat connector serves the S3-compatible API, handled by a servlet filter
+that owns every request on that port (`S3Gateway`). It authenticates, translates to the same
+storage calls, and renders S3's XML. S3 puts buckets at the root of the URL space, so a port of its
+own is what keeps `GET /{bucket}` from ever colliding with `GET /objects`.
 
 ### 3.2 chunk-service (`:8081`)
 
@@ -397,6 +412,10 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 | Multipart ETag is not the object's digest | `"sha256:<hex>-N"` digests the parts' digests, so it cannot be checked with `sha256sum`; the same object uploaded with different part sizes gets a different ETag | Clients verify each part's ETag as they go; a whole-object digest would mean reading every byte back at completion |
 | Abandoned uploads hold space | Parts are committed references, so the sweep never touches them; an abandoned upload's blobs stay until it has been idle for `expire-after` (7 days) | Abort explicitly, or lower `deepstorage.multipart.expire-after` |
 | Part boundaries cut chunks | Each part is chunked on its own, so the same bytes uploaded whole and in parts dedup everywhere except the chunks at part boundaries | Inherent to chunking parts independently, as each arrives |
+| S3 API is a subset | Multipart over S3, CopyObject (so rename/move), ACLs, tagging, versioning and presigned URLs answer `501`; clients must have multipart disabled or a threshold above their largest file | The next S3 slices; multipart reuses the native implementation |
+| One S3 bucket, one key pair | The bucket is the whole store; every S3 client shares one credential with full access | Buckets as key prefixes and per-key credentials, when there is more than one tenant |
+| Objects from before the S3 API have no MD5 | Their S3 ETag is the SHA-256 form, which clients do not check against the bytes | Re-upload, if a client insists on MD5 ETags |
+| S3 conditional GET has a narrow race | Preconditions are checked on a HEAD before the GET; a ranged GET is pinned to the checked version with `If-Range` and refused if it changed, but an unranged GET is not | Evaluate preconditions in chunk-service, against the version being read |
 | Content-defined chunking costs upload speed | ~40% slower uploads of new content than fixed (more chunks, plus the scan) | Create the store with `chunking=fixed` for write-once content; stores from before layouts were recorded stay fixed |
 | A store's layout is fixed at creation | Changing `chunking` or `chunk-size` is refused at startup | `allow-layout-change=true` switches deliberately; content stored before it does not dedup against uploads after |
 | No auth | Anyone reachable can read and write | Gateway auth at data-service |
@@ -430,7 +449,10 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 7. **Shared metadata tier** — the real fix for single-instance: a networked metadata service or
    key-space sharding, which is also the precondition for replication.
 8. **Replication and erasure coding** — real durability, once placement is no longer one disk.
-9. **S3-compatible surface** — bucket/key routing so existing tooling can point at it.
+9. **S3-compatible surface** — **first slice done:** one bucket, SigV4, listing with folders,
+   object CRUD, DeleteObjects, ranges and conditionals, MD5 ETags, verified streaming uploads.
+   Still to come: multipart over S3 (reusing item 6), CopyObject, more than one bucket, user
+   metadata, presigned URLs.
 
 ---
 
@@ -438,14 +460,15 @@ or damaged, so duplicate chunks cost a `stat`: the all-zeros 2 GiB upload went f
 
 | Layer | Coverage |
 |---|---|
-| Unit (348 in chunk-service, 21 in common) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired; the orphan sweep's reclaim, keep and refuse decisions; RFC 9110 range parsing and every range ending on a chunk boundary; corrupt and truncated chunks failing the read, quarantined, and repaired by re-upload; the scrub's missing, corrupt, paging and throttling behaviour; the pipelined blob writes (commit waits for durability, failure and abort unwind cleanly, bounded in flight); FastCDC frozen boundaries, edit locality against fixed chunking, bounds, read-granularity independence, and ranges at every variable chunk boundary; the store layout's resolution: new, unrecorded-with-data, adopted, refused, deliberately changed, and an unreadable record; multipart uploads: parts holding committed references, replacement, completion moving references atomically and discarding unlisted parts, a failed or forged assembly changing nothing, conditional abort, a 16-thread invariant over objects **and stored parts**, uploads surviving a restart, the composite ETag, stale-ETag and out-of-order refusals, a part racing an abort unwinding to nothing, ranges across part boundaries, idle expiry sparing uploads that made progress, the sweep keeping part blobs |
-| Slice and client (35) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding; `Range`/`If-Range` forwarded and `206`/`416` relayed; a committed response aborted rather than given a problem body; the multipart routes, **a part `PUT` without `partNumber` refused rather than overwriting the object**, upload ids kept inside their path segment, and JSON from a build without `parts` still reading |
-| Integration (19) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json, the sweep endpoint, every kind of range answer, a corrupt chunk aborting the download, the scrub endpoint; a full multipart cycle under content-defined chunking with `If-Range` on the multipart ETag, and its `404`/`400` problem documents |
-| End-to-end (86 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling, ranges across a chunk boundary, a flipped byte failing the download through both hops and repaired by re-upload; a scrub finding a corrupt and a missing blob nobody had read; a multipart upload out of order, its composite ETag computed independently, a range across a part boundary, a stale ETag refused, and an abort reclaiming its blobs |
+| Unit (368 in chunk-service, 28 in common, 37 in data-service's S3 package) | Chunker boundary determinism incl. an adversarial 1-byte-per-`read` stream; blob store atomicity and idempotence; the metadata **contract suite run against both store implementations**, incl. the overwrite case and a 16-thread invariant check; codec round-trip and version/corruption handling; RocksDB restart recovery, pins not persisted, and only `commit` writing; the unlink race forced deterministically from both sides; intact blobs not rewritten, truncated ones repaired; the orphan sweep's reclaim, keep and refuse decisions; RFC 9110 range parsing and every range ending on a chunk boundary; corrupt and truncated chunks failing the read, quarantined, and repaired by re-upload; the scrub's missing, corrupt, paging and throttling behaviour; the pipelined blob writes (commit waits for durability, failure and abort unwind cleanly, bounded in flight); FastCDC frozen boundaries, edit locality against fixed chunking, bounds, read-granularity independence, and ranges at every variable chunk boundary; the store layout's resolution: new, unrecorded-with-data, adopted, refused, deliberately changed, and an unreadable record; multipart uploads: parts holding committed references, replacement, completion moving references atomically and discarding unlisted parts, a failed or forged assembly changing nothing, conditional abort, a 16-thread invariant over objects **and stored parts**, uploads surviving a restart, the composite ETag, stale-ETag and out-of-order refusals, a part racing an abort unwinding to nothing, ranges across part boundaries, idle expiry sparing uploads that made progress, the sweep keeping part blobs; delimiter listing on both engines (folders counted once, pages resuming past a folder), MD5 recorded, declared digests refused before commit with the old version intact; SigV4 against **AWS's published examples** (GET, PUT with `$`, a bare subresource, an unordered query, and the signed-chunk streaming upload), tampering, clock skew, SigV2/presigned/anonymous refusals; signed, signed-trailer and unsigned-trailer `aws-chunked` bodies, every failure raised before end of stream; CRC32/CRC32C/CRC64-NVME/SHA check values; the gateway's routing, error translation, conditionals (a resumed range pinned to the checked version), and a DTD-bearing DeleteObjects refused |
+| Slice and client (37) | Routing, key normalisation, HEAD not fetching a body, listing vs catch-all precedence, error forwarding; `Range`/`If-Range` forwarded and `206`/`416` relayed; a committed response aborted rather than given a problem body; the multipart routes, **a part `PUT` without `partNumber` refused rather than overwriting the object**, upload ids kept inside their path segment, and JSON from a build without `parts` still reading; **keys encoded in full, so a `+` is not stored as a space** |
+| Integration (21) | Real HTTP against a running chunk-service: framing independence, dedup, empty objects, overwrite, listing, problem+json, the sweep endpoint, every kind of range answer, a corrupt chunk aborting the download, the scrub endpoint; a full multipart cycle under content-defined chunking with `If-Range` on the multipart ETag, and its `404`/`400` problem documents; the S3 gateway's storage contract (MD5 header, `If-Range` on the MD5 ETag, declared digests refused, delimiter listing); folder-marker keys |
+| End-to-end (89 checks) | `scripts/e2e.sh` against both services: round trip, dedup, reclamation, container URI handling, ranges across a chunk boundary, a flipped byte failing the download through both hops and repaired by re-upload; a scrub finding a corrupt and a missing blob nobody had read; a multipart upload out of order, its composite ETag computed independently, a range across a part boundary, a stale ETag refused, and an abort reclaiming its blobs; folder markers and `+` in keys |
+| S3 (49 checks) | `scripts/s3.sh` with boto3, the AWS SDK: buckets, objects with awkward keys, ranges and conditionals, the native and S3 APIs sharing objects, every payload mode (hex, unsigned, botocore-signed unsigned trailer, signed chunks), **a bad CRC, Content-MD5 or trailer, and a flipped byte in a signed chunk, each refused with nothing stored**, paging both list versions with and without folders, the `501`s, and DeleteObjects |
 | Durability (35 checks) | `scripts/durability.sh`: restarts chunk-service and asserts objects, ETags **and reference counts** survive, **a multipart upload started before the restart is kept by a sweep after it and completes**, and that an unset `chunking` adopts the recorded layout; a different layout is refused; **`kill -9` mid-upload, restart, and the sweep reclaims exactly the stranded blobs**; a second instance refuses the same root |
 | Memory (5 checks) | `scripts/memory.sh`: 2 GiB and 1 GiB round trips under 256 MiB heaps, byte-identical, no OOM, live heap under 64 MiB per process afterwards (measured 13–15 MiB) |
 
-**423 automated tests plus 126 script checks, all passing.** See [LLD](LLD.md) §11 for the
+**491 automated tests plus 178 script checks, all passing.** See [LLD](LLD.md) §11 for the
 test-by-test breakdown.
 
 The contract suite is the strongest evidence that adding persistence changed nothing observable:

@@ -1,6 +1,7 @@
 package com.deepstorage.chunk.web;
 
 import com.deepstorage.chunk.metadata.UploadNotFoundException;
+import com.deepstorage.chunk.service.DigestMismatchException;
 import com.deepstorage.chunk.service.InvalidPartException;
 import com.deepstorage.common.api.ObjectKeys.InvalidObjectKeyException;
 import jakarta.servlet.http.HttpServletResponse;
@@ -32,6 +33,15 @@ class ApiExceptionHandler {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
         problem.setTitle("Upload not found");
         problem.setProperty("uploadId", e.uploadId());
+        return problem;
+    }
+
+    /** Carries which digest failed, so the S3 gateway can answer BadDigest or XAmzContentSHA256Mismatch. */
+    @ExceptionHandler(DigestMismatchException.class)
+    ProblemDetail handleDigestMismatch(DigestMismatchException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, e.getMessage());
+        problem.setTitle("Digest mismatch");
+        problem.setProperty("algorithm", e.algorithm());
         return problem;
     }
 
