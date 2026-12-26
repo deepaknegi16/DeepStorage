@@ -3,6 +3,7 @@ package com.deepstorage.chunk.web;
 import com.deepstorage.chunk.metadata.UploadNotFoundException;
 import com.deepstorage.chunk.service.DigestMismatchException;
 import com.deepstorage.chunk.service.InvalidPartException;
+import com.deepstorage.chunk.service.PreconditionFailedException;
 import com.deepstorage.common.api.ObjectKeys.InvalidObjectKeyException;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
@@ -42,6 +43,15 @@ class ApiExceptionHandler {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, e.getMessage());
         problem.setTitle("Digest mismatch");
         problem.setProperty("algorithm", e.algorithm());
+        return problem;
+    }
+
+    /** A 404 when the condition needed an object and there is none, as S3 answers it. */
+    @ExceptionHandler(PreconditionFailedException.class)
+    ProblemDetail handlePreconditionFailed(PreconditionFailedException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(
+                e.objectExists() ? HttpStatus.PRECONDITION_FAILED : HttpStatus.NOT_FOUND, e.getMessage());
+        problem.setTitle(e.objectExists() ? "Precondition failed" : "Object not found");
         return problem;
     }
 

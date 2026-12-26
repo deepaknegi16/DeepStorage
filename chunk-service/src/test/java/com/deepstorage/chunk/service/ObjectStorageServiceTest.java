@@ -859,7 +859,7 @@ class ObjectStorageServiceTest {
         byte[] content = random(2 * CHUNK);
         String md5 = HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(content));
 
-        service.ingest("ok.bin", null, new ByteArrayInputStream(content), sha256Hex(content).toUpperCase(), md5);
+        service.ingest("ok.bin", null, new ByteArrayInputStream(content), sha256Hex(content).toUpperCase(), md5, WriteCondition.NONE);
 
         assertArrayEquals(content, get("ok.bin"));
     }
@@ -873,14 +873,77 @@ class ObjectStorageServiceTest {
         byte[] content = random(3 * CHUNK);
 
         DigestMismatchException sha = assertThrows(DigestMismatchException.class, () ->
-                service.ingest("k.bin", null, new ByteArrayInputStream(content), "0".repeat(64), null));
+                service.ingest("k.bin", null, new ByteArrayInputStream(content), "0".repeat(64), null, WriteCondition.NONE));
         DigestMismatchException md5 = assertThrows(DigestMismatchException.class, () ->
-                service.ingest("k.bin", null, new ByteArrayInputStream(content), null, "0".repeat(32)));
+                service.ingest("k.bin", null, new ByteArrayInputStream(content), null, "0".repeat(32), WriteCondition.NONE));
 
         assertEquals("sha256", sha.algorithm());
         assertEquals("md5", md5.algorithm());
         assertArrayEquals(old, get("k.bin"), "the previous version is untouched");
         assertEquals(blobsBefore, blobCount(), "the refused upload's blobs are reclaimed");
+    }
+
+    private static final WriteCondition CREATE_ONLY = new WriteCondition(null, "*");
+
+    private ObjectMetadata putIf(String key, InputStream content, WriteCondition condition) throws IOException {
+        return service.ingest(key, null, content, null, null, condition);
+    }
+
+    @Test
+    @DisplayName("create-only stores a new key, and refuses an existing one without reading the body")
+    void createOnly() throws Exception {
+        byte[] first = random(CHUNK + 1);
+        putIf("k", new ByteArrayInputStream(first), CREATE_ONLY);
+
+        assertTrue(assertThrows(PreconditionFailedException.class, () -> putIf("k", new InputStream() {
+            @Override
+            public int read() {
+                throw new AssertionError("the body was read");
+            }
+        }, CREATE_ONLY)).objectExists());
+
+        assertArrayEquals(first, get("k"));
+    }
+
+    @Test
+    @DisplayName("create-only is decided at the commit: a key created while the body streamed is not overwritten")
+    void createOnlyRace() throws Exception {
+        byte[] winner = random(CHUNK + 1);
+        byte[] late = random(3 * CHUNK + 7);
+        InputStream slow = new java.io.FilterInputStream(new ByteArrayInputStream(late)) {
+            private boolean raced;
+
+            @Override
+            public int read(byte[] buf, int off, int len) throws IOException {
+                if (!raced) {
+                    raced = true;
+                    service.ingest("k", null, new ByteArrayInputStream(winner));
+                }
+                return super.read(buf, off, len);
+            }
+        };
+
+        assertThrows(PreconditionFailedException.class, () -> putIf("k", slow, CREATE_ONLY));
+
+        assertArrayEquals(winner, get("k"));
+        assertEquals(2, blobCount(), "the loser's blobs are reclaimed");
+    }
+
+    @Test
+    @DisplayName("If-Match replaces only the version it names, by either ETag, and needs an object to exist")
+    void ifMatch() throws Exception {
+        assertFalse(assertThrows(PreconditionFailedException.class, () ->
+                putIf("k", new ByteArrayInputStream(random(5)), new WriteCondition("*", null))).objectExists());
+
+        ObjectMetadata v1 = put("k", random(10));
+        ObjectMetadata v2 = putIf("k", new ByteArrayInputStream(random(11)), new WriteCondition(v1.toSummary().s3Etag(), null));
+        assertThrows(PreconditionFailedException.class, () ->
+                putIf("k", new ByteArrayInputStream(random(12)), new WriteCondition(v1.toSummary().s3Etag(), null)));
+        ObjectMetadata v3 = putIf("k", new ByteArrayInputStream(random(13)), new WriteCondition(v2.toSummary().etagHeader(), null));
+        putIf("k", new ByteArrayInputStream(random(14)), new WriteCondition(v3.md5(), null));
+
+        assertEquals(14, get("k").length);
+        assertThrows(IllegalArgumentException.class, () -> new WriteCondition(null, "\"abc\""));
     }
 
     @FunctionalInterface
@@ -929,7 +992,8 @@ class ObjectStorageServiceTest {
         }
         @Override public void retain(String hash) { delegate.retain(hash); }
         @Override public List<String> release(List<String> hashes) { return delegate.release(hashes); }
-        @Override public List<String> commit(ObjectMetadata metadata) { return delegate.commit(metadata); }
+        @Override public List<String> commit(ObjectMetadata metadata,
+                java.util.function.Consumer<java.util.Optional<ObjectMetadata>> check) { return delegate.commit(metadata, check); }
         @Override public void createUpload(com.deepstorage.common.api.MultipartUpload upload) {
             delegate.createUpload(upload);
         }

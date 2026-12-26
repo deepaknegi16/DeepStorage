@@ -336,9 +336,13 @@ final class S3Gateway extends OncePerRequestFilter {
             throw S3Exception.notImplemented("CopyObject");
         }
         ObjectKeys.validate(key);
+        String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
+        if (ifNoneMatch != null && !ifNoneMatch.strip().equals("*")) {
+            throw S3Exception.notImplemented("If-None-Match with a value other than * on PutObject");   // as in S3
+        }
         UploadBody body = uploadBody(signed, request);
         ObjectMetadata stored = storage.upload(key, request.getContentType(), body.length(), body.stream(),
-                body.expectedSha256(), body.expectedMd5());
+                body.expectedSha256(), body.expectedMd5(), request.getHeader(HttpHeaders.IF_MATCH), ifNoneMatch);
         response.setStatus(200);
         response.setHeader(HttpHeaders.ETAG, stored.toSummary().s3Etag());
         response.setContentLength(0);
@@ -779,6 +783,9 @@ final class S3Gateway extends OncePerRequestFilter {
         int status = e.status().value();
         if (status == 404 && "Upload not found".equals(title)) {
             return noSuchUpload();
+        }
+        if (status == 412) {
+            return new S3Exception(412, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.");
         }
         if (status == 400 && "Invalid part".equals(title)) {
             return new S3Exception(400, "InvalidPart", "One or more of the specified parts could not be found. The part "

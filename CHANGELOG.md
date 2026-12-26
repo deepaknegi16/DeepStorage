@@ -10,7 +10,21 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### S3 multipart upload — `pending` · 2026-12-26
+### Fix: S3 PutObject ignored `If-None-Match` and `If-Match` — `pending` · 2026-12-26
+
+- A client that asked not to overwrite an object overwrote it, and was told it had succeeded.
+- `If-None-Match: *` now only creates, and `If-Match` only replaces the version it names; otherwise
+  `412 PreconditionFailed`, or `404 NoSuchKey` when `If-Match` finds no object, as in S3. Any other
+  `If-None-Match` value is `501`.
+- Decided inside the metadata commit, under its lock, so of several concurrent creates exactly one
+  wins. Also tried before the body is read, so a refused upload need not send all of it.
+- Not done: the native `PUT /objects/` still ignores both headers, and CompleteMultipartUpload still
+  answers them with `501`.
+- Verified: 514 automated tests (+8), including a key created while the losing body streams;
+  `scripts/s3.sh` 76/76 (+7, with 8 concurrent creates) against a content-defined and a fixed store;
+  `e2e.sh` 89/89; `durability.sh` 35/35; `memory.sh` 5/5.
+
+### S3 multipart upload — `2ba641a` · 2026-12-26
 
 Roadmap item 9, second slice. S3 tools switch to multipart for large files, so they now work with
 their default settings.

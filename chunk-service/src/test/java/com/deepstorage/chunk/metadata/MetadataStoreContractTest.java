@@ -1104,4 +1104,24 @@ abstract class MetadataStoreContractTest {
                     "rc[h] must equal the occurrences across surviving objects and stored parts");
         }
     }
+
+    @Test
+    @DisplayName("a commit's check sees the current object, and if it throws nothing changes and the pins are still held")
+    void conditionalCommit() {
+        List<Optional<ObjectMetadata>> seen = new ArrayList<>();
+        store.retain(h("A"));
+        store.commit(metadata("k", h("A")), seen::add);
+        store.retain(h("B"));
+
+        assertThrows(UnsupportedOperationException.class, () -> store.commit(metadata("k", h("B")), current -> {
+            seen.add(current);
+            throw new UnsupportedOperationException();
+        }));
+
+        assertEquals(List.of(Optional.empty(), Optional.of(metadata("k", h("A")))), seen);
+        assertEquals(metadata("k", h("A")), store.get("k").orElseThrow());
+        assertTrue(store.isCommitted(h("A")));
+        assertFalse(store.isCommitted(h("B")));
+        assertEquals(List.of(h("B")), store.release(List.of(h("B"))), "the caller still held its pin");
+    }
 }

@@ -180,7 +180,7 @@ class S3GatewayTest {
     void putSignedPayload() throws Exception {
         byte[] body = "abc".getBytes(StandardCharsets.UTF_8);
         String sha = SigV4.sha256Hex(body);
-        when(storage.upload(eq("photos/"), eq("text/plain"), eq(3L), any(InputStream.class), eq(sha), isNull()))
+        when(storage.upload(eq("photos/"), eq("text/plain"), eq(3L), any(InputStream.class), eq(sha), isNull(), any(), any()))
                 .thenReturn(stored("photos/", "900150983cd24fb0d6963f7d28e17f72"));
         MockHttpServletRequest request = request("PUT", "/deepstorage/photos/", null);
         request.setContent(body);
@@ -197,7 +197,7 @@ class S3GatewayTest {
     void contentMd5() throws Exception {
         byte[] body = "abc".getBytes(StandardCharsets.UTF_8);
         byte[] md5 = MessageDigest.getInstance("MD5").digest(body);
-        when(storage.upload(anyString(), any(), anyLong(), any(InputStream.class), isNull(), eq(HexFormat.of().formatHex(md5))))
+        when(storage.upload(anyString(), any(), anyLong(), any(InputStream.class), isNull(), eq(HexFormat.of().formatHex(md5)), any(), any()))
                 .thenReturn(stored("k", HexFormat.of().formatHex(md5)));
         MockHttpServletRequest request = request("PUT", "/deepstorage/k", null);
         request.setContent(body);
@@ -215,7 +215,7 @@ class S3GatewayTest {
     @Test
     @DisplayName("a body checked here (checksum header, aws-chunked) goes to storage without a length")
     void bodiesCheckedHereAreSentChunked() throws Exception {
-        when(storage.upload(anyString(), any(), anyLong(), any(InputStream.class), any(), any()))
+        when(storage.upload(anyString(), any(), anyLong(), any(InputStream.class), any(), any(), any(), any()))
                 .thenReturn(stored("k", null));
         MockHttpServletRequest withChecksum = request("PUT", "/deepstorage/k", null);
         withChecksum.setContent("abc".getBytes(StandardCharsets.UTF_8));
@@ -229,7 +229,7 @@ class S3GatewayTest {
         send(signed(chunked, "STREAMING-UNSIGNED-PAYLOAD-TRAILER"));
 
         verify(storage, org.mockito.Mockito.times(2))
-                .upload(eq("k"), any(), eq(-1L), any(InputStream.class), isNull(), isNull());
+                .upload(eq("k"), any(), eq(-1L), any(InputStream.class), isNull(), isNull(), any(), any());
     }
 
     @Test
@@ -243,7 +243,7 @@ class S3GatewayTest {
 
         assertEquals(501, send(signed(request("GET", "/deepstorage/k", "acl"))).getStatus());
         assertEquals(501, send(signed(request("GET", "/deepstorage", "policy"))).getStatus());
-        verify(storage, never()).upload(anyString(), any(), anyLong(), any(InputStream.class), any(), any());
+        verify(storage, never()).upload(anyString(), any(), anyLong(), any(InputStream.class), any(), any(), any(), any());
     }
 
     @Test
@@ -270,7 +270,7 @@ class S3GatewayTest {
         assertEquals(404, head.getStatus());
         assertEquals(0, head.getContentAsByteArray().length, "HEAD carries no body");
 
-        when(storage.upload(anyString(), any(), anyLong(), any(InputStream.class), any(), any()))
+        when(storage.upload(anyString(), any(), anyLong(), any(InputStream.class), any(), any(), any(), any()))
                 .thenThrow(new UpstreamProblemException(HttpStatus.BAD_REQUEST, MediaType.APPLICATION_PROBLEM_JSON,
                         "{\"title\":\"Digest mismatch\",\"algorithm\":\"md5\"}".getBytes()));
         MockHttpServletResponse digest = send(signed(request("PUT", "/deepstorage/k", null), "UNSIGNED-PAYLOAD"));
@@ -608,5 +608,25 @@ class S3GatewayTest {
 
         when(storage.completeUpload(anyString(), anyString(), any())).thenThrow(problem(HttpStatus.BAD_REQUEST, "Invalid part"));
         assertError(400, "InvalidPart", complete("<CompleteMultipartUpload>" + partXml(1, M1) + "</CompleteMultipartUpload>"));
+    }
+
+    @Test
+    @DisplayName("a conditional PutObject hands its conditions to storage, and a refusal is 412 PreconditionFailed")
+    void conditionalPut() throws Exception {
+        when(storage.upload(anyString(), any(), anyLong(), any(InputStream.class), any(), any(), isNull(), eq("*")))
+                .thenThrow(problem(HttpStatus.PRECONDITION_FAILED, "Precondition failed"));
+        MockHttpServletRequest create = request("PUT", "/deepstorage/k", null);
+        create.addHeader("If-None-Match", "*");
+        assertError(412, "PreconditionFailed", send(signed(create)));
+
+        when(storage.upload(anyString(), any(), anyLong(), any(InputStream.class), any(), any(), eq("\"" + M1 + "\""), isNull()))
+                .thenReturn(stored("k", M2));
+        MockHttpServletRequest replace = request("PUT", "/deepstorage/k", null);
+        replace.addHeader("If-Match", "\"" + M1 + "\"");
+        assertEquals(200, send(signed(replace)).getStatus());
+
+        MockHttpServletRequest unsupported = request("PUT", "/deepstorage/k", null);
+        unsupported.addHeader("If-None-Match", "\"" + M1 + "\"");
+        assertError(501, "NotImplemented", send(signed(unsupported)));
     }
 }

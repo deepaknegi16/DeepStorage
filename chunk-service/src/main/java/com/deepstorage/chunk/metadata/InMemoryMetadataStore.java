@@ -11,6 +11,7 @@ import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -204,9 +205,10 @@ public final class InMemoryMetadataStore implements MetadataStore {
     }
 
     @Override
-    public List<String> commit(ObjectMetadata metadata) {
+    public List<String> commit(ObjectMetadata metadata, Consumer<Optional<ObjectMetadata>> check) {
         lock.writeLock().lock();
         try {
+            check.accept(Optional.ofNullable(objects.get(metadata.key())));
             // The upload's pins become the new object's committed references. Transferred
             // before the old version is released, so chunks the versions share never touch zero.
             pins.unpinAll(metadata.chunkHashes());

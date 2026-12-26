@@ -13,8 +13,10 @@ from botocore.awsrequest import AWSRequest
 from botocore.config import Config
 from botocore.credentials import Credentials
 from boto3.s3.transfer import TransferConfig
+from concurrent.futures import ThreadPoolExecutor
 
 S3, NATIVE, AK, SK, BUCKET = sys.argv[1:6]
+MIB = 1024 * 1024
 passed = failed = 0
 
 
@@ -91,6 +93,20 @@ check("and NoSuchKey on GET", code(lambda: s3.get_object(Bucket=BUCKET, Key="s3c
 check("an empty object", (s3.put_object(Bucket=BUCKET, Key="s3check/empty", Body=b"")["ETag"],
                           s3.get_object(Bucket=BUCKET, Key="s3check/empty")["Body"].read()), (f'"{md5(b"")}"', b""))
 check("a folder marker can be created", code(lambda: s3.put_object(Bucket=BUCKET, Key="s3check/folder/", Body=b"")), "ok")
+
+section("conditional PutObject")
+ck = "s3check/conditional"
+v1 = s3.put_object(Bucket=BUCKET, Key=ck, Body=b"one", IfNoneMatch="*")["ETag"]
+check("IfNoneMatch=* creates a new key", v1, f'"{md5(b"one")}"')
+check("and refuses an existing one", code(lambda: s3.put_object(Bucket=BUCKET, Key=ck, Body=os.urandom(20 * MIB), IfNoneMatch="*")), "PreconditionFailed")
+check("which is unchanged", s3.get_object(Bucket=BUCKET, Key=ck)["Body"].read(), b"one")
+check("IfMatch on the current ETag replaces", code(lambda: s3.put_object(Bucket=BUCKET, Key=ck, Body=b"two", IfMatch=v1)), "ok")
+check("IfMatch on a stale ETag is refused", code(lambda: s3.put_object(Bucket=BUCKET, Key=ck, Body=b"three", IfMatch=v1)), "PreconditionFailed")
+check("IfMatch with no object is NoSuchKey", code(lambda: s3.put_object(Bucket=BUCKET, Key=ck + "-none", Body=b"x", IfMatch=v1)), "NoSuchKey")
+with ThreadPoolExecutor(8) as pool:
+    results = list(pool.map(lambda i: code(lambda: s3.put_object(Bucket=BUCKET, Key=ck + "-race",
+                                                                 Body=os.urandom(MIB), IfNoneMatch="*")), range(8)))
+check("of 8 concurrent creates exactly one wins", sorted(results), ["PreconditionFailed"] * 7 + ["ok"])
 
 section("the native API sees the same store")
 conn = http.client.HTTPConnection(urllib.parse.urlparse(NATIVE).netloc)
@@ -237,7 +253,6 @@ def composite(*parts):
     return f'"{md5(b"".join(hashlib.md5(p).digest() for p in parts))}-{len(parts)}"'
 
 
-MIB = 1024 * 1024
 check("upload_file with default settings uses multipart", code(lambda: s3.upload_file(path, BUCKET, mp,
       ExtraArgs={"ContentType": "video/mp4"})), "ok")
 head = s3.head_object(Bucket=BUCKET, Key=mp)

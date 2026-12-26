@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -374,7 +375,7 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
     }
 
     @Override
-    public List<String> commit(ObjectMetadata metadata) {
+    public List<String> commit(ObjectMetadata metadata, Consumer<Optional<ObjectMetadata>> check) {
         List<String> incoming = metadata.chunkHashes();
         lock.writeLock().lock();
         try {
@@ -385,6 +386,7 @@ public final class RocksDbMetadataStore implements MetadataStore, Closeable {
             boolean written = false;
             try (WriteBatch batch = new WriteBatch()) {
                 Optional<ObjectMetadata> previous = readObject(metadata.key());
+                check.accept(previous);   // if it throws, nothing is written and the pins go back
                 List<String> outgoing = previous.map(ObjectMetadata::chunkHashes).orElseGet(List::of);
                 Map<String, Long> counts = currentCounts(incoming, outgoing);
 

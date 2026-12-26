@@ -229,4 +229,17 @@ class ChunkServiceClientTest {
         server.verify();
         assertEquals("\"bb\"", part.s3Etag());
     }
+
+    @Test
+    @DisplayName("an upload carries its conditions to storage")
+    void uploadConditions() {
+        server.expect(requestTo("http://chunk/internal/objects?key=k"))
+                .andExpect(header(HttpHeaders.IF_MATCH, "\"a\""))
+                .andExpect(header(HttpHeaders.IF_NONE_MATCH, "*"))
+                .andRespond(withStatus(HttpStatus.PRECONDITION_FAILED));
+
+        org.junit.jupiter.api.Assertions.assertThrows(UpstreamProblemException.class, () -> client.upload("k", null, 0,
+                new java.io.ByteArrayInputStream(new byte[0]), null, null, "\"a\"", "*"));
+        server.verify();
+    }
 }

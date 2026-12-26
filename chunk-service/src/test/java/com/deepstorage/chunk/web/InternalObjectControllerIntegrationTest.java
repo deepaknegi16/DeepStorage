@@ -516,4 +516,24 @@ class InternalObjectControllerIntegrationTest {
         assertTrue(response.body().contains("\"corruptCount\":0"), response.body());
         assertEquals(204, delete("scrub/a.bin").statusCode());
     }
+
+    @Test
+    @DisplayName("a conditional PUT: 201 to create, 412 for an existing or changed object, 404 when If-Match finds none")
+    void conditionalPut() throws Exception {
+        String key = "cond/k.bin";
+        assertEquals(404, putWith(key, "If-Match", "*").statusCode());
+        assertEquals(201, putWith(key, "If-None-Match", "*").statusCode());
+        HttpResponse<String> exists = putWith(key, "If-None-Match", "*");
+        assertEquals(412, exists.statusCode());
+        assertTrue(exists.body().contains("\"title\":\"Precondition failed\""), exists.body());
+        assertEquals(412, putWith(key, "If-Match", "\"nope\"").statusCode());
+        assertEquals(201, putWith(key, "If-Match", head(key).headers().firstValue("ETag").orElseThrow()).statusCode());
+        assertEquals(400, putWith(key, "If-None-Match", "\"nope\"").statusCode());
+        assertEquals(204, delete(key).statusCode());
+    }
+
+    private HttpResponse<String> putWith(String key, String header, String value) throws Exception {
+        return http.send(HttpRequest.newBuilder(uri("", key)).header(header, value)
+                .PUT(HttpRequest.BodyPublishers.ofByteArray(new byte[]{1, 2, 3})).build(), HttpResponse.BodyHandlers.ofString());
+    }
 }

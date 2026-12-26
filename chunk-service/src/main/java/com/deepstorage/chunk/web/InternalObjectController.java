@@ -2,6 +2,7 @@ package com.deepstorage.chunk.web;
 
 import com.deepstorage.chunk.service.ObjectReadHandle;
 import com.deepstorage.chunk.service.ObjectStorageService;
+import com.deepstorage.chunk.service.WriteCondition;
 import com.deepstorage.common.api.InternalHeaders;
 import com.deepstorage.common.api.ListObjectsResponse;
 import com.deepstorage.common.api.ObjectKeys;
@@ -60,11 +61,14 @@ class InternalObjectController {
             String objectContentType,
             @RequestHeader(value = InternalHeaders.EXPECTED_SHA256, required = false) String expectedSha256,
             @RequestHeader(value = InternalHeaders.EXPECTED_MD5, required = false) String expectedMd5,
+            @RequestHeader(value = HttpHeaders.IF_MATCH, required = false) String ifMatch,
+            @RequestHeader(value = HttpHeaders.IF_NONE_MATCH, required = false) String ifNoneMatch,
             HttpServletRequest request) throws IOException {
 
         ObjectKeys.validate(key);
         try (InputStream body = request.getInputStream()) {
-            ObjectMetadata stored = storage.ingest(key, objectContentType, body, expectedSha256, expectedMd5);
+            ObjectMetadata stored = storage.ingest(key, objectContentType, body, expectedSha256, expectedMd5,
+                    new WriteCondition(ifMatch, ifNoneMatch));
             return ResponseEntity.status(HttpStatus.CREATED).body(stored);
         }
     }

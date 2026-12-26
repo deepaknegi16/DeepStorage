@@ -6,6 +6,7 @@ import com.deepstorage.common.api.ObjectSummary;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -186,7 +187,18 @@ public interface MetadataStore {
      * @throws IllegalStateException if the caller does not hold a pin for every occurrence in the
      *                               chunk list; nothing changes
      */
-    List<String> commit(ObjectMetadata metadata);
+    default List<String> commit(ObjectMetadata metadata) {
+        return commit(metadata, current -> { });
+    }
+
+    /**
+     * As {@link #commit(ObjectMetadata)}, if {@code check} accepts the object now at the key.
+     *
+     * <p>{@code check} runs under the store's lock, so the object cannot change between being
+     * checked and being replaced; it must be quick and must not call back into this store. If it
+     * throws, nothing changes, the caller still holds its pins, and the exception propagates.
+     */
+    List<String> commit(ObjectMetadata metadata, Consumer<Optional<ObjectMetadata>> check);
 
     /** @return empty if the key does not exist */
     Optional<DeleteResult> delete(String key);

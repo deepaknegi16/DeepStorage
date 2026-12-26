@@ -83,7 +83,7 @@ public class ObjectStorageService {
      * this upload wrote.
      */
     public ObjectMetadata ingest(String key, String contentType, InputStream in) throws IOException {
-        return ingest(key, contentType, in, null, null);
+        return ingest(key, contentType, in, null, null, WriteCondition.NONE);
     }
 
     /**
@@ -93,10 +93,17 @@ public class ObjectStorageService {
      *
      * @param expectedSha256 hex, or null for no check
      * @param expectedMd5    hex, or null for no check
-     * @throws DigestMismatchException if either digest differs
+     * @param condition      what must hold of the key. Decided in the commit, atomically with it;
+     *                       also tried before the body is read, so an upload that is already
+     *                       refused does not send all of it first
+     * @throws DigestMismatchException     if either digest differs
+     * @throws PreconditionFailedException if {@code condition} does not hold
      */
-    public ObjectMetadata ingest(String key, String contentType, InputStream in,
-                                 String expectedSha256, String expectedMd5) throws IOException {
+    public ObjectMetadata ingest(String key, String contentType, InputStream in, String expectedSha256,
+                                 String expectedMd5, WriteCondition condition) throws IOException {
+        if (!condition.isNone()) {
+            condition.check(metadata.get(key));
+        }
         return storeThenCommit(key, in, (size, sha256, md5, chunkHashes) -> {
             DigestMismatchException.check(expectedSha256, sha256, expectedMd5, md5);
             ObjectMetadata stored = new ObjectMetadata(
@@ -108,7 +115,7 @@ public class ObjectStorageService {
                     chunkHashes,
                     0,
                     md5);
-            return new Committed<>(stored, metadata.commit(stored));
+            return new Committed<>(stored, metadata.commit(stored, condition::check));
         });
     }
 

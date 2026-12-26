@@ -56,20 +56,29 @@ public class ChunkServiceClient {
      *                      encoding and the length is unknown
      */
     public ObjectMetadata upload(String key, String contentType, long contentLength, InputStream body) {
-        return upload(key, contentType, contentLength, body, null, null);
+        return upload(key, contentType, contentLength, body, null, null, null, null);
     }
 
     /**
      * As {@link #upload(String, String, long, InputStream)}, asking storage to refuse the upload
-     * before it commits unless the body has these digests.
+     * before it commits unless the body has these digests and the key meets these conditions.
      *
      * @param expectedSha256 hex, or null
      * @param expectedMd5    hex, or null
+     * @param ifMatch        ETags, one of which the object being replaced must have, or null
+     * @param ifNoneMatch    {@code *} to only create, never replace, or null
      */
     public ObjectMetadata upload(String key, String contentType, long contentLength, InputStream body,
-                                 String expectedSha256, String expectedMd5) {
-        return streamUp(OBJECTS, key, contentType, contentLength, body, ObjectMetadata.class,
-                headers -> expectDigests(headers, expectedSha256, expectedMd5));
+                                 String expectedSha256, String expectedMd5, String ifMatch, String ifNoneMatch) {
+        return streamUp(OBJECTS, key, contentType, contentLength, body, ObjectMetadata.class, headers -> {
+            expectDigests(headers, expectedSha256, expectedMd5);
+            if (ifMatch != null) {
+                headers.set(HttpHeaders.IF_MATCH, ifMatch);
+            }
+            if (ifNoneMatch != null) {
+                headers.set(HttpHeaders.IF_NONE_MATCH, ifNoneMatch);
+            }
+        });
     }
 
     private static void expectDigests(HttpHeaders headers, String expectedSha256, String expectedMd5) {

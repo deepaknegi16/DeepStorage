@@ -122,7 +122,7 @@ In the client: endpoint `http://<host>:9000`, the key pair above, bucket `deepst
 |---|---|
 | ListBuckets, HeadBucket, GetBucketLocation, GetBucketVersioning | Versioning is always off |
 | ListObjects (v1) and ListObjectsV2 | `prefix`, `delimiter` (folders), `max-keys` up to 1000, paging, `encoding-type=url` |
-| PutObject | Signed or unsigned payloads, `aws-chunked` streaming bodies, `Content-MD5` and `x-amz-checksum-*` all verified before the object is stored |
+| PutObject | Signed or unsigned payloads, `aws-chunked` streaming bodies, `Content-MD5` and `x-amz-checksum-*` all verified before the object is stored. `If-None-Match: *` (create only) and `If-Match` |
 | Multipart upload: Create, UploadPart, ListParts, Complete, Abort | Clients' default settings work. Parts are verified like PutObject bodies; no minimum part size. Same uploads as the native API's |
 | GetObject, HeadObject | Ranges, `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` |
 | DeleteObject, DeleteObjects | Deleting a missing key succeeds, as in S3 |
@@ -185,9 +185,9 @@ and `chunk-size` in `<root>/layout.properties` when it is created, and every sta
 ## Verifying
 
 ```bash
-./mvnw verify                      # 506 unit, slice, and integration tests
+./mvnw verify                      # 514 unit, slice, and integration tests
 scripts/e2e.sh                     # 89 checks against two running services
-scripts/s3.sh                      # 69 checks of the S3 API with boto3, the AWS SDK for Python
+scripts/s3.sh                      # 76 checks of the S3 API with boto3, the AWS SDK for Python
 scripts/durability.sh              # 35 checks: metadata, the store layout and a multipart upload survive a restart; a kill -9 mid-upload is swept clean
 scripts/memory.sh                  # 5 checks: 3 GiB through 256 MiB heaps leaves < 64 MiB live heap
 ```
