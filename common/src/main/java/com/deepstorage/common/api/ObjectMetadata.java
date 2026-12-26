@@ -18,9 +18,9 @@ import java.util.List;
  * @param parts 0 for an object stored by a single upload, otherwise how many parts it was
  *              assembled from. Boxed so that JSON without the field, from a build that predates
  *              multipart uploads, still reads: absent means 0
- * @param md5   hex MD5 of the whole object, or null: objects stored before MD5 was recorded, and
- *              objects assembled from a multipart upload, have none. It is what S3 clients
- *              expect as the ETag of a single upload
+ * @param md5   the digest behind the S3 ETag, or null for an object stored before MD5s were
+ *              recorded. Hex MD5 of the whole object when {@code parts} is 0; otherwise hex MD5
+ *              over its parts' raw MD5 digests in order, which is S3's scheme
  */
 public record ObjectMetadata(
         String key,

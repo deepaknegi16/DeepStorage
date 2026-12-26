@@ -1,10 +1,12 @@
 package com.deepstorage.data.s3;
 
+import com.deepstorage.common.api.CompleteMultipartUploadRequest;
 import com.deepstorage.common.api.InternalHeaders;
 import com.deepstorage.common.api.ListObjectsResponse;
 import com.deepstorage.common.api.ObjectKeys;
 import com.deepstorage.common.api.ObjectKeys.InvalidObjectKeyException;
 import com.deepstorage.common.api.ObjectMetadata;
+import com.deepstorage.common.api.UploadedPart;
 import com.deepstorage.data.client.ChunkServiceClient;
 import com.deepstorage.data.client.UpstreamProblemException;
 import jakarta.servlet.FilterChain;
@@ -28,6 +30,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -44,8 +47,9 @@ import java.util.regex.Pattern;
  * <h2>Scope</h2>
  * One bucket, which is the whole store. Supported: ListBuckets, HeadBucket, GetBucketLocation,
  * GetBucketVersioning (always unversioned), ListObjects v1 and v2 with delimiter and paging,
- * PutObject, GetObject with ranges, HeadObject, DeleteObject and DeleteObjects. Everything else,
- * multipart upload and CopyObject included, is answered {@code 501 NotImplemented} rather than
+ * PutObject, GetObject with ranges, HeadObject, DeleteObject and DeleteObjects; and multipart
+ * upload: Create, UploadPart, ListParts, Complete and Abort. Everything else,
+ * CopyObject and UploadPartCopy included, is answered {@code 501 NotImplemented} rather than
  * mistaken for something else: a CopyObject is a PUT with an empty body, and treating it as a
  * PutObject would replace the target with zero bytes.
  *
@@ -73,8 +77,13 @@ final class S3Gateway extends OncePerRequestFilter {
     private static final Pattern PROBLEM_DETAIL = Pattern.compile("\"detail\"\\s*:\\s*\"([^\"]*)\"");
     private static final Pattern PROBLEM_ALGORITHM = Pattern.compile("\"algorithm\"\\s*:\\s*\"([^\"]*)\"");
     private static final int MAX_LIST_KEYS = 1000;
-    /** A DeleteObjects body: at most 1000 keys of at most 1 KiB, plus markup. */
-    private static final int MAX_DELETE_BODY = 4 * 1024 * 1024;
+    private static final int MAX_LIST_PARTS = 1000;
+    private static final int MAX_PART_NUMBER = 10_000;
+    /**
+     * An XML request body. The largest are a DeleteObjects of 1000 keys of 1 KiB and a
+     * CompleteMultipartUpload of 10,000 parts, each under 400 bytes even with a checksum.
+     */
+    private static final int MAX_XML_BODY = 4 * 1024 * 1024;
 
     /** Bucket subresources this server does not implement; asked for, they get 501. */
     private static final Set<String> BUCKET_SUBRESOURCES = Set.of("acl", "policy", "policyStatus", "cors",
@@ -207,18 +216,7 @@ final class S3Gateway extends OncePerRequestFilter {
         if (encoding != null && !encoding.equals("url")) {
             throw new S3Exception(400, "InvalidArgument", "Invalid Encoding Method specified in Request");
         }
-        int maxKeys = MAX_LIST_KEYS;
-        String maxKeysParam = first(query, "max-keys");
-        if (maxKeysParam != null) {
-            try {
-                maxKeys = Math.min(MAX_LIST_KEYS, Integer.parseInt(maxKeysParam));
-            } catch (NumberFormatException e) {
-                maxKeys = -1;
-            }
-            if (maxKeys < 0) {
-                throw new S3Exception(400, "InvalidArgument", "max-keys must be a non-negative integer.");
-            }
-        }
+        int maxKeys = Math.min(MAX_LIST_KEYS, intParam(query, "max-keys", MAX_LIST_KEYS));
 
         String token = v2 ? first(query, "continuation-token") : null;
         String startAfterParam = v2 ? emptyToNull(first(query, "start-after")) : emptyToNull(first(query, "marker"));
@@ -254,22 +252,7 @@ final class S3Gateway extends OncePerRequestFilter {
      */
     private void deleteObjects(SigV4.Verified signed, HttpServletRequest request, HttpServletResponse response)
             throws IOException {
-        byte[] body;
-        try (InputStream in = request.getInputStream()) {
-            body = in.readNBytes(MAX_DELETE_BODY + 1);
-        }
-        if (body.length > MAX_DELETE_BODY) {
-            throw new S3Exception(400, "MaxMessageLengthExceeded", "The delete request is too large.");
-        }
-        String payloadHash = signed.payloadHash();
-        if (HEX_SHA256.matcher(payloadHash).matches() && !SigV4.sha256Hex(body).equalsIgnoreCase(payloadHash)) {
-            throw new S3Exception(400, "XAmzContentSHA256Mismatch",
-                    "The provided 'x-amz-content-sha256' header does not match what was computed.");
-        }
-        String contentMd5 = request.getHeader("Content-MD5");
-        if (contentMd5 != null && !md5Hex(body).equals(expectedMd5(contentMd5))) {
-            throw new S3Exception(400, "BadDigest", "The Content-MD5 you specified did not match what we received.");
-        }
+        byte[] body = readXmlBody(signed, request);
         try (InputStream in = new ChecksumHeaders(request).wrap(new ByteArrayInputStream(body))) {
             in.transferTo(OutputStream.nullOutputStream());
         }
@@ -289,15 +272,48 @@ final class S3Gateway extends OncePerRequestFilter {
         writeXml(response, S3Xml.deleteResult(delete.quiet() ? List.of() : deleted, failures));
     }
 
+    /** A small XML request body, read whole, with its signed hash and Content-MD5 checked. */
+    private static byte[] readXmlBody(SigV4.Verified signed, HttpServletRequest request) throws IOException {
+        byte[] body;
+        try (InputStream in = request.getInputStream()) {
+            body = in.readNBytes(MAX_XML_BODY + 1);
+        }
+        if (body.length > MAX_XML_BODY) {
+            throw new S3Exception(400, "MaxMessageLengthExceeded", "Your request was too large.");
+        }
+        String payloadHash = signed.payloadHash();
+        if (HEX_SHA256.matcher(payloadHash).matches() && !SigV4.sha256Hex(body).equalsIgnoreCase(payloadHash)) {
+            throw new S3Exception(400, "XAmzContentSHA256Mismatch",
+                    "The provided 'x-amz-content-sha256' header does not match what was computed.");
+        }
+        String contentMd5 = request.getHeader("Content-MD5");
+        if (contentMd5 != null && !md5Hex(body).equals(expectedMd5(contentMd5))) {
+            throw new S3Exception(400, "BadDigest", "The Content-MD5 you specified did not match what we received.");
+        }
+        return body;
+    }
+
     // --- object ---------------------------------------------------------------------------------
 
     private void objectOperation(String method, String key, Map<String, List<String>> query, SigV4.Verified signed,
                                  HttpServletRequest request, HttpServletResponse response) throws IOException {
-        if (query.containsKey("uploads") || query.containsKey("uploadId")) {
-            throw S3Exception.notImplemented("Multipart upload over the S3 API (disable multipart uploads in the "
-                    + "client, or raise its threshold)");
-        }
         rejectSubresources(query, OBJECT_SUBRESOURCES, "This object operation");
+        if (query.containsKey("uploads") || query.containsKey("uploadId")) {
+            multipartOperation(method, key, query, signed, request, response);
+            return;
+        }
+        String partNumber = first(query, "partNumber");
+        if (partNumber != null) {
+            if (method.equals("PUT")) {
+                // Never a PutObject: that would replace the whole object with one part's bytes.
+                throw new S3Exception(400, "InvalidArgument", "A part upload needs an uploadId as well as a partNumber.");
+            }
+            // Part 1 is answered with the whole object and no x-amz-mp-parts-count, which tells a
+            // client there are no further parts to fetch. Any other part would be the wrong bytes.
+            if (!partNumber.equals("1")) {
+                throw S3Exception.notImplemented("Reading an object by part number");
+            }
+        }
         String versionId = first(query, "versionId");
         if (versionId != null && !versionId.equals("null")) {
             throw S3Exception.notImplemented("Object versions");
@@ -320,7 +336,26 @@ final class S3Gateway extends OncePerRequestFilter {
             throw S3Exception.notImplemented("CopyObject");
         }
         ObjectKeys.validate(key);
+        UploadBody body = uploadBody(signed, request);
+        ObjectMetadata stored = storage.upload(key, request.getContentType(), body.length(), body.stream(),
+                body.expectedSha256(), body.expectedMd5());
+        response.setStatus(200);
+        response.setHeader(HttpHeaders.ETAG, stored.toSummary().s3Etag());
+        response.setContentLength(0);
+    }
 
+    /**
+     * An object's or a part's bytes as they go to storage.
+     *
+     * @param length         -1 when the final checks run here as the body ends; see the class comment
+     * @param expectedSha256 for storage to enforce, or null
+     * @param expectedMd5    for storage to enforce, or null
+     */
+    private record UploadBody(InputStream stream, long length, String expectedSha256, String expectedMd5) {
+    }
+
+    /** Decodes the body and arranges for every promise the request makes about it to be checked. */
+    private static UploadBody uploadBody(SigV4.Verified signed, HttpServletRequest request) throws IOException {
         InputStream body = request.getInputStream();
         long length = request.getContentLengthLong();
         String expectedSha256 = null;
@@ -341,12 +376,117 @@ final class S3Gateway extends OncePerRequestFilter {
             length = -1;
         }
         String contentMd5 = request.getHeader("Content-MD5");
-        String expectedMd5 = contentMd5 == null ? null : expectedMd5(contentMd5);
+        return new UploadBody(body, length, expectedSha256, contentMd5 == null ? null : expectedMd5(contentMd5));
+    }
 
-        ObjectMetadata stored = storage.upload(key, request.getContentType(), length, body, expectedSha256, expectedMd5);
+    // --- multipart upload -----------------------------------------------------------------------
+
+    /** Everything addressed by {@code ?uploads} or {@code ?uploadId=}. */
+    private void multipartOperation(String method, String key, Map<String, List<String>> query, SigV4.Verified signed,
+                                    HttpServletRequest request, HttpServletResponse response) throws IOException {
+        ObjectKeys.validate(key);
+        String uploadId = first(query, "uploadId");
+        if (uploadId == null && method.equals("POST")) {
+            writeXml(response, S3Xml.initiateMultipartUpload(properties.bucket(), key,
+                    storage.initiateUpload(key, request.getContentType()).uploadId()));
+            return;
+        }
+        if (uploadId == null) {
+            throw new S3Exception(405, "MethodNotAllowed", "The specified method is not allowed against this resource.");
+        }
+        if (uploadId.isBlank()) {
+            throw noSuchUpload();
+        }
+        switch (method) {
+            case "PUT" -> uploadPart(key, uploadId, query, signed, request, response);
+            case "GET" -> listParts(key, uploadId, query, response);
+            case "POST" -> completeUpload(key, uploadId, signed, request, response);
+            case "DELETE" -> {
+                storage.abortUpload(key, uploadId);
+                response.setStatus(204);
+            }
+            default -> throw new S3Exception(405, "MethodNotAllowed", "The specified method is not allowed against this resource.");
+        }
+    }
+
+    private void uploadPart(String key, String uploadId, Map<String, List<String>> query, SigV4.Verified signed,
+                            HttpServletRequest request, HttpServletResponse response) throws IOException {
+        if (request.getHeader("x-amz-copy-source") != null) {
+            throw S3Exception.notImplemented("UploadPartCopy");   // as for CopyObject, its body is empty
+        }
+        int partNumber = intParam(query, "partNumber", 0);
+        if (partNumber < 1 || partNumber > MAX_PART_NUMBER) {
+            throw new S3Exception(400, "InvalidArgument",
+                    "Part number must be an integer between 1 and " + MAX_PART_NUMBER + ", inclusive");
+        }
+        UploadBody body = uploadBody(signed, request);
+        UploadedPart part = storage.uploadPart(key, uploadId, partNumber, body.length(), body.stream(),
+                body.expectedSha256(), body.expectedMd5());
         response.setStatus(200);
-        response.setHeader(HttpHeaders.ETAG, stored.toSummary().s3Etag());
+        response.setHeader(HttpHeaders.ETAG, part.s3Etag());
         response.setContentLength(0);
+    }
+
+    private void listParts(String key, String uploadId, Map<String, List<String>> query, HttpServletResponse response)
+            throws IOException {
+        int maxParts = Math.min(MAX_LIST_PARTS, intParam(query, "max-parts", MAX_LIST_PARTS));
+        int marker = intParam(query, "part-number-marker", 0);
+        List<UploadedPart> rest = storage.listParts(key, uploadId).parts().stream()
+                .filter(part -> part.partNumber() > marker).toList();
+        List<UploadedPart> page = rest.subList(0, Math.min(maxParts, rest.size()));
+        // A page of no parts cannot advance the marker, so it never claims there is more.
+        writeXml(response, S3Xml.listParts(properties.bucket(), key, uploadId, marker, maxParts, page,
+                maxParts > 0 && page.size() < rest.size()));
+    }
+
+    /**
+     * Conditions this server cannot honour are refused, not ignored: a client that asked not to
+     * overwrite, or for the whole object to match a checksum, must not be told that it did.
+     */
+    private void completeUpload(String key, String uploadId, SigV4.Verified signed, HttpServletRequest request,
+                                HttpServletResponse response) throws IOException {
+        if (request.getHeader(HttpHeaders.IF_MATCH) != null || request.getHeader(HttpHeaders.IF_NONE_MATCH) != null) {
+            throw S3Exception.notImplemented("A conditional CompleteMultipartUpload");
+        }
+        // On this request the header describes the assembled object, not the body.
+        if (new ChecksumHeaders(request).present()) {
+            throw S3Exception.notImplemented("A whole-object checksum on CompleteMultipartUpload");
+        }
+        CompleteMultipartUploadRequest parts = S3Xml.parseComplete(new ByteArrayInputStream(readXmlBody(signed, request)));
+        int previous = 0;
+        for (CompleteMultipartUploadRequest.Part part : parts.parts()) {
+            if (part.partNumber() <= previous) {
+                throw new S3Exception(400, "InvalidPartOrder", "The list of parts was not in ascending order. "
+                        + "Parts must be ordered by part number.");
+            }
+            previous = part.partNumber();
+        }
+        String expectedSize = request.getHeader("x-amz-mp-object-size");
+        if (expectedSize != null) {
+            requireSize(key, uploadId, parts, expectedSize.strip());
+        }
+        ObjectMetadata object = storage.completeUpload(key, uploadId, parts);
+        writeXml(response, S3Xml.completeMultipartUpload(request.getRequestURL().toString(), properties.bucket(), key,
+                object.toSummary().s3Etag()));
+    }
+
+    /**
+     * Checked before completing, yet safe against a part replaced in between: a replacement of
+     * another size has another ETag, which storage refuses when it completes.
+     */
+    private void requireSize(String key, String uploadId, CompleteMultipartUploadRequest parts, String expected) {
+        Set<Integer> listed = new HashSet<>();
+        parts.parts().forEach(part -> listed.add(part.partNumber()));
+        long size = storage.listParts(key, uploadId).parts().stream()
+                .filter(part -> listed.contains(part.partNumber())).mapToLong(UploadedPart::size).sum();
+        if (!expected.equals(Long.toString(size))) {
+            throw S3Exception.invalidRequest("The provided 'x-amz-mp-object-size' header does not match what was computed.");
+        }
+    }
+
+    private static S3Exception noSuchUpload() {
+        return new S3Exception(404, "NoSuchUpload", "The specified multipart upload does not exist. The upload ID might "
+                + "be invalid, or the multipart upload might have been aborted or completed.");
     }
 
     private void getObject(String key, HttpServletRequest request, HttpServletResponse response) {
@@ -491,7 +631,7 @@ final class S3Gateway extends OncePerRequestFilter {
         }
     }
 
-    /** {@code "<md5>"} when storage recorded one, else the native ETag without its prefix. */
+    /** {@code "<md5>"} or {@code "<md5>-<parts>"} when storage recorded one, else the native ETag without its prefix. */
     private static String s3Etag(HttpHeaders headers) {
         String md5 = headers.getFirst(InternalHeaders.CONTENT_MD5);
         if (md5 != null) {
@@ -637,6 +777,13 @@ final class S3Gateway extends OncePerRequestFilter {
         String title = group(PROBLEM_TITLE, body);
         String detail = group(PROBLEM_DETAIL, body);
         int status = e.status().value();
+        if (status == 404 && "Upload not found".equals(title)) {
+            return noSuchUpload();
+        }
+        if (status == 400 && "Invalid part".equals(title)) {
+            return new S3Exception(400, "InvalidPart", "One or more of the specified parts could not be found. The part "
+                    + "might not have been uploaded, or the specified entity tag might not have matched the part's entity tag.");
+        }
         if (status == 404) {
             return new S3Exception(404, "NoSuchKey", "The specified key does not exist.");
         }
@@ -692,6 +839,23 @@ final class S3Gateway extends OncePerRequestFilter {
         } catch (NumberFormatException e) {
             throw S3Exception.invalidRequest("x-amz-decoded-content-length must be a number.");
         }
+    }
+
+    /** @throws S3Exception if the parameter is present and not a non-negative integer */
+    private static int intParam(Map<String, List<String>> query, String name, int absent) {
+        String value = first(query, name);
+        if (value == null) {
+            return absent;
+        }
+        try {
+            int parsed = Integer.parseInt(value);
+            if (parsed >= 0) {
+                return parsed;
+            }
+        } catch (NumberFormatException e) {
+            // falls through
+        }
+        throw new S3Exception(400, "InvalidArgument", name + " must be a non-negative integer.");
     }
 
     private static String first(Map<String, List<String>> query, String name) {

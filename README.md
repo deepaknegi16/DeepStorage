@@ -123,6 +123,7 @@ In the client: endpoint `http://<host>:9000`, the key pair above, bucket `deepst
 | ListBuckets, HeadBucket, GetBucketLocation, GetBucketVersioning | Versioning is always off |
 | ListObjects (v1) and ListObjectsV2 | `prefix`, `delimiter` (folders), `max-keys` up to 1000, paging, `encoding-type=url` |
 | PutObject | Signed or unsigned payloads, `aws-chunked` streaming bodies, `Content-MD5` and `x-amz-checksum-*` all verified before the object is stored |
+| Multipart upload: Create, UploadPart, ListParts, Complete, Abort | Clients' default settings work. Parts are verified like PutObject bodies; no minimum part size. Same uploads as the native API's |
 | GetObject, HeadObject | Ranges, `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` |
 | DeleteObject, DeleteObjects | Deleting a missing key succeeds, as in S3 |
 
@@ -130,12 +131,11 @@ In the client: endpoint `http://<host>:9000`, the key pair above, bucket `deepst
   15 minutes from the server's clock refused. SigV2 and presigned URLs are refused.
 - **ETags** are the MD5 of the object, as S3 clients expect, for anything uploaded from this
   version on. Objects stored earlier have no MD5 and show their SHA-256 instead (64 hex
-  characters, so no client mistakes it for an MD5). Multipart objects show `"<hex>-N"`.
-- **Not implemented, answered `501 NotImplemented`:** multipart upload over S3, CopyObject (so
-  rename and move), ACLs, tagging, versions, presigned URLs, and every other bucket configuration
-  API. **In the client's settings, turn multipart uploads off or raise the multipart threshold above
-  your largest file**, or files over the client's default threshold fail to upload. Objects
-  are not limited in size.
+  characters, so no client mistakes it for an MD5). Multipart objects
+  show S3's `"<md5 of the parts' MD5s>-N"`.
+- **Not implemented, answered `501 NotImplemented`:** CopyObject and UploadPartCopy (so rename
+  and move), ListMultipartUploads, ACLs, tagging, versions, presigned URLs, and every other bucket
+  configuration API. Objects are not limited in size.
 - User metadata (`x-amz-meta-*`) and `Content-Encoding` are not stored.
 - Plain HTTP only, like the rest of the service: put TLS in front if the network is not trusted,
   because SigV4 protects requests from tampering, not from being read.
@@ -185,9 +185,9 @@ and `chunk-size` in `<root>/layout.properties` when it is created, and every sta
 ## Verifying
 
 ```bash
-./mvnw verify                      # 491 unit, slice, and integration tests
+./mvnw verify                      # 506 unit, slice, and integration tests
 scripts/e2e.sh                     # 89 checks against two running services
-scripts/s3.sh                      # 49 checks of the S3 API with boto3, the AWS SDK for Python
+scripts/s3.sh                      # 69 checks of the S3 API with boto3, the AWS SDK for Python
 scripts/durability.sh              # 35 checks: metadata, the store layout and a multipart upload survive a restart; a kill -9 mid-upload is swept clean
 scripts/memory.sh                  # 5 checks: 3 GiB through 256 MiB heaps leaves < 64 MiB live heap
 ```
@@ -321,7 +321,7 @@ chunk 7 after `Content-Length` had already been sent.
   blob (throttled to 64 MiB/s by default), quarantines corrupt ones, reports missing ones, and names
   the objects to re-upload. Run it now with `curl -X POST localhost:8081/internal/maintenance/scrub`.
   A missing blob can only be reported, not restored: there is no second copy to restore it from.
-- No authentication, no multipart upload, no replication. Only single byte ranges are served as
+- No authentication on the native API (the S3 API requires SigV4), no replication. Only single byte ranges are served as
   `206`; a multi-range request gets the whole object.
 - **New stores use content-defined chunking**, so an edited object re-chunks only around the
   edit. A store from before layouts were recorded stays on fixed chunking (see *Store layout*):

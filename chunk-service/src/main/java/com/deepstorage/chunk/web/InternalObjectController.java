@@ -170,7 +170,7 @@ class InternalObjectController {
         response.setContentType(metadata.contentType());
         response.setHeader(HttpHeaders.ETAG, metadata.toSummary().etagHeader());
         if (metadata.md5() != null) {
-            response.setHeader(InternalHeaders.CONTENT_MD5, metadata.md5());
+            response.setHeader(InternalHeaders.CONTENT_MD5, metadata.toSummary().s3Etag().replace("\"", ""));
         }
         response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
         response.setHeader(HttpHeaders.LAST_MODIFIED,

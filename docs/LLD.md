@@ -1,6 +1,6 @@
 # DeepStorage — Low Level Design
 
-**Status:** Milestone 1 implemented and verified; persistence, verified reads, range reads, scrub, content-defined chunking and multipart upload added since · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-12-20
+**Status:** Milestone 1 implemented and verified; persistence, verified reads, range reads, scrub, content-defined chunking and multipart upload added since · **Version:** 0.1.0-SNAPSHOT · **Last updated:** 2026-12-26
 
 Companion to the [HLD](HLD.md), which covers context and rationale. This document covers
 mechanics: types, contracts, algorithms, concurrency, failure handling, and the test that pins
@@ -46,7 +46,7 @@ DeepStorage/
 │                                 Checksums, S3Xml, S3Exception, S3StreamException
 └── scripts/
     ├── e2e.sh                    89 checks against two running services
-    ├── s3.sh, s3_check.py        49 checks of the S3 API with boto3
+    ├── s3.sh, s3_check.py        69 checks of the S3 API with boto3
     ├── durability.sh             35 checks; restarts and kills chunk-service itself
     └── memory.sh                 5 checks; live heap after 3 GiB through 256 MiB heaps
 ```
@@ -531,8 +531,9 @@ never completes a multipart upload stays readable by older builds. A version 2 r
 count below 1 is refused as corrupt.
 
 Upload record (keyed by upload id): `u8` version 1, `utf` key, `utf` contentType, `i64`+`i32`
-createdAt, `i64`+`i32` updatedAt. Part record (keyed by upload id and number): `u8` version 1,
-`i64` size, `i64`+`i32` createdAt, `i32` chunk count, 32 B per chunk hash, 32 B etag. Each has its
+createdAt, `i64`+`i32` updatedAt. Part record (keyed by upload id and number): `u8` version 1 or 2,
+`i64` size, `i64`+`i32` createdAt, `i32` chunk count, 32 B per chunk hash, 32 B etag, and
+in version 2 a 16 B MD5. Every part this build stores is version 2; version 1 still reads. Each has its
 own version byte and refuses one it does not know.
 
 **Version 3** appends, after the part count (which may then be 0), a `u8` MD5 flag and the 16-byte
@@ -866,6 +867,10 @@ digests of 32 bytes), so holding the lock for it costs little.
 alternative, a digest of the object's bytes, needs every byte read back during the completion
 request.
 
+The same scheme over the parts' MD5s, S3's own, is stored as the object's `md5` and shown only by the S3
+API. A listed part may be named by either digest. If any part has no MD5 (stored before they were
+recorded), the object gets none, and S3 shows the SHA-256 form.
+
 **Ids and keys.** An upload id is 128 bits from `SecureRandom`, as 32 hex characters. Every request
 names the key too, and `requireUpload` treats an id under the wrong key as not found, checked
 before a part's body is read. A malformed id is simply absent in both stores; nothing parses it
@@ -885,7 +890,7 @@ upload in progress as metadata, so a store holding only uploads still sweeps. Th
 **Tests:** the multipart section of `MetadataStoreContractTest` (18 cases × 2 stores, plus a
 16-thread invariant over objects and stored parts), `RocksDbMetadataStoreTest.Persistence`
 (`uploadsSurviveRestart`, `abortIsDurable`, `partsAreScopedToTheirUpload`), `MultipartUploadServiceTest`
-(21, real blobs), `OrphanSweeperTest.keepsMultipartParts`, `InternalUploadControllerIntegrationTest`.
+(25, real blobs), `OrphanSweeperTest.keepsMultipartParts`, `InternalUploadControllerIntegrationTest`.
 
 ## 9. HTTP layer
 
@@ -1070,22 +1075,33 @@ in the last signed chunk is refused with nothing stored, although every byte had
 unversioned); ListObjects v1 (`marker`/`NextMarker`) and v2 (`continuation-token`, `start-after`,
 `KeyCount`), with `delimiter`, `max-keys` up to 1000, and `encoding-type=url` form-encoding keys
 and prefixes the way the SDKs decode them; PutObject; GetObject with `Range`; HeadObject;
-DeleteObject (missing is success); DeleteObjects (body bounded at 4 MiB, its hash, `Content-MD5`
+multipart upload (below); DeleteObject (missing is success); DeleteObjects (body bounded at 4 MiB, its hash, `Content-MD5`
 and checksum verified before any key is deleted, parsed with DTDs and external entities off).
 Everything else is `501 NotImplemented`, notably **CopyObject**: it is a PUT with an empty body
 and an `x-amz-copy-source` header, and treating it as a PutObject would replace the target with
 zero bytes.
 
-**ETags and conditionals.** The S3 ETag is `"<md5>"` when recorded, else the native ETag without
+**Multipart.** `POST ?uploads`, `PUT ?partNumber=&uploadId=`, `GET`, `POST` and `DELETE ?uploadId=` map onto the
+native uploads (§8.7). A part's body takes the same path as an object's (`uploadBody`), so the table above
+applies to it unchanged. The completion's XML is bounded at 4 MiB and parsed without DTDs; order is
+checked here (`InvalidPartOrder`), ETags in storage under its lock (`InvalidPart`). On a completion an
+`x-amz-checksum-*` header describes the assembled object, which would have to be read back to check, so
+it is `501`, as are `If-Match`/`If-None-Match`: ignoring either would claim a guarantee not given.
+`x-amz-mp-object-size` is checked against the listed parts first; a part replaced in between has another
+ETag, so storage still refuses it. UploadPartCopy is `501`, or its empty body would store an empty part.
+A `PUT` with `partNumber` but no `uploadId` is `400`. A completion repeated after it succeeded is
+`NoSuchUpload`, because the upload record is gone.
+
+**ETags and conditionals.** The S3 ETag is `"<md5>"`, or `"<md5>-N"` for multipart, when recorded, else the native ETag without
 `sha256:` (64 hex, or `-N` for multipart), so no client mistakes it for an MD5. chunk-service sends
-the MD5 as `X-DeepStorage-Content-MD5` and accepts it in `If-Range`. `If-Match`, `If-None-Match`,
+that ETag as `X-DeepStorage-Content-MD5` and accepts it in `If-Range`. `If-Match`, `If-None-Match`,
 `If-Modified-Since` and `If-Unmodified-Since` are evaluated in RFC 9110's order against a HEAD.
 For a ranged GET the range is then pinned to the checked version with `If-Range`, and a `200` in
 reply (the object changed in between) becomes `412`. That keeps a resumed download from splicing a
 range of a new object onto the old one.
 
 **Errors.** S3's XML `<Error>` with S3's codes, plus `x-amz-request-id` on every response:
-`NoSuchKey` from a storage 404, `BadDigest` / `XAmzContentSHA256Mismatch` from a digest mismatch,
+`NoSuchKey` or `NoSuchUpload` from a storage 404, `BadDigest` / `XAmzContentSHA256Mismatch` from a digest mismatch,
 `KeyTooLongError` / `InvalidArgument` for a bad key, `ServiceUnavailable` (503) when storage is
 unreachable, `InternalError` otherwise. Only 500 and 503 are logged with a stack trace; refusals,
 `501`s included, are expected traffic.
@@ -1161,25 +1177,25 @@ clearer and free of the converter's length quirk.
 | `FileSystemBlobStoreTest` | 19 | Fan-out path, stage/sync/publish/discard, `size`, quarantine kept outside the swept tree, `hashes()` listing only well-placed blobs, stale-vs-fresh staging cleanup, offset/length slicing, idempotent `put`, **an intact blob is not rewritten** (file identity unchanged), **a truncated blob is repaired**, re-create after delete, no stray temp files, malformed-hash rejection, 8-thread concurrent `put` |
 | `MetadataStoreContractTest` | 69 **× 2 stores** | **Overwrite orphan set**, `isCommitted` ignoring pins, paging committed chunks and objects, `isReferenced` seeing both halves of the count, occurrence symmetry, unbalanced release, release cannot drop a committed reference, commit requires a pin per occurrence, an in-flight pin outliving its last object, `getAndRetain` pinning, listing semantics, 16-thread refcount invariant; multipart: committed part references, replacement, atomic completion and its refusals, conditional abort, a 16-thread invariant over objects and parts; delimiter listing, folders counted once and skipped by seek, paging past a folder — asserted of the in-memory *and* RocksDB implementations |
 | `RocksDbMetadataStoreTest.Persistence` | 14 | Objects, chunk order and repeats, and **reference counts** survive close/reopen; **pins do not**; only `commit` writes; durable delete and overwrite; listing after restart; exclusive directory lock; **an upload and its parts survive a restart and complete after it**; a durable abort; parts scoped to their upload; malformed ids absent |
-| `MetadataCodecTest` | 35 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records; version 2 multipart objects, **single-upload objects still version 1 byte for byte**, upload and part records; version 3 with an MD5, the oldest sufficient version chosen |
+| `MetadataCodecTest` | 36 | Field-for-field round trip, nanosecond precision, chunk order and repeats, Unicode keys, raw-byte hash sizing, version byte, refused unknown version, truncated and malformed records; version 2 multipart objects, **single-upload objects still version 1 byte for byte**, upload and part records; version 3 with an MD5, the oldest sufficient version chosen |
 | `RangeRequestTest` | 32 | RFC 9110 single ranges, suffixes, clamping, saturation, unsatisfiable cases, ignored forms, `If-Range` strong comparison |
 | `IntegrityScrubberTest` | 7 | Healthy, missing with affected objects, corrupt then repaired, pinned-only not expected, paging, disabled, throttle |
-| `MultipartUploadServiceTest` | 21 | Real chunker + blob store + KV: out-of-order round trip, the composite ETag, parts durable before completion, retry replacement, unlisted parts and replaced objects reclaimed, dedup across parts, stale/missing/out-of-order refusals leaving the upload intact, both ETag forms, part-number bounds, uploads bound to their key, abort keeping shared blobs, **a part racing an abort unwinding to nothing**, ranges across part boundaries, idle expiry sparing active uploads, paging |
+| `MultipartUploadServiceTest` | 25 | Real chunker + blob store + KV: out-of-order round trip, the composite ETag, parts durable before completion, retry replacement, unlisted parts and replaced objects reclaimed, dedup across parts, stale/missing/out-of-order refusals leaving the upload intact, both ETag forms, part-number bounds, uploads bound to their key, abort keeping shared blobs, **a part racing an abort unwinding to nothing**, ranges across part boundaries, idle expiry sparing active uploads, paging |
 | `OrphanSweeperTest` | 9 | Keeps a multipart upload's part blobs with no object in the store, reclaims a stranded blob, keeps a pinned in-flight one, idempotent, staging grace, refuses on empty metadata, disabled, one sweep at a time |
 | `ObjectStorageServiceTest` | 40 | Real chunker + blob store + KV together: round trip, **pipelined writes: commit waits for durability, a failed fsync or an abort unwinds cleanly, repeats staged once, in-flight bounded**, the same under content-defined chunking incl. ranges at every variable boundary and an edited copy adding ≤3 blobs, dangling-reference verdict, **a corrupt or truncated chunk failing the read, quarantined, repaired by re-upload**, a partial edge chunk served unverified, ranges at every chunk boundary and across repeated chunks, dedup, empty object, overwrite sharing, read-vs-delete, three unwind scenarios, **the unlink race forced from both sides**, and from the sweep; the MD5 recorded, declared digests accepted, and a mismatch unwound with the old version intact |
 | `StoreLayoutTest` | 10 | New-store defaults, an unrecorded store with data staying fixed, adopting a recorded layout, **refusing a different one with the record unchanged**, a deliberate change, an unreadable record refused |
 | `ChunkLocksTest` | 3 | Same hash → same stripe, spread across stripes, power-of-two stripe count |
 | `ApiExceptionHandlerTest` (both services) | 2 + 3 | A failure after the response is committed is rethrown so the connection aborts |
-| `InternalUploadControllerIntegrationTest` | 4 | Real HTTP under content-defined chunking: a full cycle in both framings with `If-Range` on the multipart ETag, `404` for unknown/wrong-key/malformed ids, `400` naming the part, abort reclaiming blobs |
+| `InternalUploadControllerIntegrationTest` | 5 | Real HTTP under content-defined chunking: a full cycle in both framings with `If-Range` on the multipart ETag, `404` for unknown/wrong-key/malformed ids, `400` naming the part, abort reclaiming blobs |
 | `InternalObjectControllerIntegrationTest` | 17 | Real HTTP: chunked vs fixed-length framing equivalence, `Content-Length` presence, problem+json, invalid keys, the sweep endpoint, `206`/`416`/`200` range answers and `If-Range`, a corrupt chunk aborting the download, the scrub endpoint, a folder-marker key, the S3 gateway's storage contract |
 | `ObjectControllerTest` | 23 | Routing, key capture, HEAD not downloading, route precedence, error forwarding, `Range`/`If-Range` passed through; each multipart route, a part without `partNumber` refused, form-encoded parts refused |
-| `ChunkServiceClientTest` | 11 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range`; multipart paths and bodies, the upload id confined to its segment, JSON without `parts` reading as a single upload; keys and listing parameters encoded in full |
+| `ChunkServiceClientTest` | 12 | The storage hop forwards range headers and relays `206` and `416` with their `Content-Range`; multipart paths and bodies, the upload id confined to its segment, JSON without `parts` reading as a single upload; keys and listing parameters encoded in full |
 | `SigV4Test` | 8 | **AWS's published S3 examples** (GET with a range, PUT with `$` sent raw or encoded and a signed `Date`, a bare `?lifecycle`, an unordered query), tampering, another secret or key, clock skew, anonymous/SigV2/presigned refused, canonical encoding |
 | `AwsChunkedInputStreamTest` | 7 | **AWS's streaming example** (seed and three chunk signatures), a bad signature on the last data or final chunk, altered data, length and truncation, unsigned and signed trailers |
 | `ChecksumsTest` | 4 | CRC32, CRC32C, CRC64/NVME, SHA-1, SHA-256 against check values; a wrong header checksum failing at end of stream |
-| `S3GatewayTest` | 18 | Port routing, anonymous refused, ListBuckets, path vs virtual-hosted, digests passed down, bodies checked here sent without a length, CopyObject and multipart `501`, missing delete succeeding, error translation, the S3 ETag on GET, both list versions with url encoding and tokens, DeleteObjects and its hash check, XXE refused, conditionals and the pinned resumed range |
-| **Total automated** | **491** | |
-| `scripts/s3.sh` | 49 checks | boto3 against both live services: everything the S3 API supports, every payload mode, refused bodies leaving nothing stored, both list versions paged with and without folders, the `501`s |
+| `S3GatewayTest` | 26 | Port routing, anonymous refused, ListBuckets, path vs virtual-hosted, digests passed down, bodies checked here sent without a length, CopyObject `501`; multipart: digests passed down, paging, escaped ETags, malformed and unsupported completions completing nothing, missing delete succeeding, error translation, the S3 ETag on GET, both list versions with url encoding and tokens, DeleteObjects and its hash check, XXE refused, conditionals and the pinned resumed range |
+| **Total automated** | **506** | |
+| `scripts/s3.sh` | 69 checks | boto3 against both live services: everything the S3 API supports, every payload mode, refused bodies leaving nothing stored, both list versions paged with and without folders, the `501`s |
 | `scripts/e2e.sh` | 89 checks | Both services live: round trip, dedup, reclamation to zero blobs, container URI handling, ranges against `dd` slices, a flipped byte failing the download and repaired by re-upload, a scrub finding unread damage; a multipart upload end to end, its ETag recomputed independently, and an abort |
 | `scripts/memory.sh` | 5 checks | Both services under `-Xmx256m`: 3 GiB of round trips byte-identical, no OOM, live heap under 64 MiB |
 | `scripts/durability.sh` | 35 checks | Restarts chunk-service; asserts recovery, a multipart upload resumed across the restart, and that an unset `chunking` adopts the recorded layout while a different one is refused; kills it mid-upload and asserts the sweep reclaims exactly the stranded blobs; a second instance refuses the same root |

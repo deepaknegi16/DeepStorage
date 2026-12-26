@@ -51,10 +51,13 @@ class InternalUploadController {
     /** Streams the body into storage as one part; nothing buffers it, as for a whole object. */
     @PutMapping("/{uploadId}/parts/{partNumber}")
     UploadedPart uploadPart(@PathVariable String uploadId, @PathVariable int partNumber,
-                            @RequestParam String key, HttpServletRequest request) throws IOException {
+                            @RequestParam String key,
+                            @RequestHeader(value = InternalHeaders.EXPECTED_SHA256, required = false) String expectedSha256,
+                            @RequestHeader(value = InternalHeaders.EXPECTED_MD5, required = false) String expectedMd5,
+                            HttpServletRequest request) throws IOException {
         ObjectKeys.validate(key);
         try (InputStream body = request.getInputStream()) {
-            return uploads.uploadPart(key, uploadId, partNumber, body);
+            return uploads.uploadPart(key, uploadId, partNumber, body, expectedSha256, expectedMd5);
         }
     }
 

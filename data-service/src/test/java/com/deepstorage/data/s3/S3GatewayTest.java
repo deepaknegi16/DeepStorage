@@ -1,8 +1,12 @@
 package com.deepstorage.data.s3;
 
+import com.deepstorage.common.api.CompleteMultipartUploadRequest;
 import com.deepstorage.common.api.ListObjectsResponse;
+import com.deepstorage.common.api.ListPartsResponse;
+import com.deepstorage.common.api.MultipartUpload;
 import com.deepstorage.common.api.ObjectMetadata;
 import com.deepstorage.common.api.ObjectSummary;
+import com.deepstorage.common.api.UploadedPart;
 import com.deepstorage.data.client.ChunkServiceClient;
 import com.deepstorage.data.client.UpstreamProblemException;
 import jakarta.servlet.FilterChain;
@@ -30,6 +34,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -228,7 +233,7 @@ class S3GatewayTest {
     }
 
     @Test
-    @DisplayName("CopyObject and multipart are 501, never mistaken for a PutObject")
+    @DisplayName("CopyObject and unsupported subresources are 501, never mistaken for a PutObject")
     void notImplemented() throws Exception {
         MockHttpServletRequest copy = request("PUT", "/deepstorage/target", null);
         copy.addHeader("x-amz-copy-source", "/deepstorage/source");
@@ -236,7 +241,6 @@ class S3GatewayTest {
         assertEquals(501, response.getStatus());
         assertTrue(xml(response).contains("CopyObject"), xml(response));
 
-        assertEquals(501, send(signed(request("POST", "/deepstorage/big.bin", "uploads"))).getStatus());
         assertEquals(501, send(signed(request("GET", "/deepstorage/k", "acl"))).getStatus());
         assertEquals(501, send(signed(request("GET", "/deepstorage", "policy"))).getStatus());
         verify(storage, never()).upload(anyString(), any(), anyLong(), any(InputStream.class), any(), any());
@@ -430,5 +434,179 @@ class S3GatewayTest {
 
         assertEquals(412, response.getStatus());
         assertTrue(xml(response).contains("PreconditionFailed"), "never a range of a different object");
+    }
+
+    // --- multipart upload -----------------------------------------------------------------------
+
+    private static final String ID = "0123456789abcdef0123456789abcdef";
+    private static final String M1 = "1".repeat(32);
+    private static final String M2 = "2".repeat(32);
+
+    private static UploadedPart part(int number, long size, String md5) {
+        return new UploadedPart(number, size, "ab".repeat(32), NOW, md5);
+    }
+
+    private static UpstreamProblemException problem(HttpStatus status, String title) {
+        return new UpstreamProblemException(status, MediaType.APPLICATION_PROBLEM_JSON,
+                ("{\"title\":\"" + title + "\",\"detail\":\"d\"}").getBytes(StandardCharsets.UTF_8));
+    }
+
+    private MockHttpServletResponse complete(String body, String... headers) throws Exception {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        MockHttpServletRequest request = request("POST", "/deepstorage/big.bin", "uploadId=" + ID);
+        request.setContent(bytes);
+        for (int i = 0; i < headers.length; i += 2) {
+            request.addHeader(headers[i], headers[i + 1]);
+        }
+        return send(signed(request, SigV4.sha256Hex(bytes)));
+    }
+
+    private static String partXml(int number, String etag) {
+        return "<Part><ETag>" + etag + "</ETag><PartNumber>" + number + "</PartNumber></Part>";
+    }
+
+    private static void assertError(int status, String code, MockHttpServletResponse response) throws Exception {
+        assertEquals(status, response.getStatus(), xml(response));
+        assertTrue(xml(response).contains("<Code>" + code + "</Code>"), xml(response));
+    }
+
+    @Test
+    @DisplayName("CreateMultipartUpload passes the content type down and answers the upload id")
+    void createMultipart() throws Exception {
+        when(storage.initiateUpload("big.bin", "video/mp4"))
+                .thenReturn(new MultipartUpload(ID, "big.bin", "video/mp4", NOW, NOW));
+        MockHttpServletRequest request = request("POST", "/deepstorage/big.bin", "uploads=");
+        request.setContentType("video/mp4");
+
+        String result = xml(send(signed(request)));
+
+        assertTrue(result.contains("<InitiateMultipartUploadResult"), result);
+        assertTrue(result.contains("<Bucket>deepstorage</Bucket><Key>big.bin</Key><UploadId>" + ID + "</UploadId>"), result);
+    }
+
+    @Test
+    @DisplayName("UploadPart passes the signed hash and Content-MD5 down, and answers the part's MD5 ETag")
+    void uploadPart() throws Exception {
+        byte[] body = "abc".getBytes(StandardCharsets.UTF_8);
+        byte[] md5 = MessageDigest.getInstance("MD5").digest(body);
+        String md5Hex = HexFormat.of().formatHex(md5);
+        String sha = SigV4.sha256Hex(body);
+        when(storage.uploadPart(eq("big.bin"), eq(ID), eq(7), eq(3L), any(InputStream.class), eq(sha), eq(md5Hex)))
+                .thenReturn(part(7, 3, md5Hex));
+        MockHttpServletRequest request = request("PUT", "/deepstorage/big.bin", "partNumber=7&uploadId=" + ID);
+        request.setContent(body);
+        request.addHeader("Content-MD5", Base64.getEncoder().encodeToString(md5));
+
+        MockHttpServletResponse response = send(signed(request, sha));
+
+        assertEquals(200, response.getStatus(), xml(response));
+        assertEquals("\"" + md5Hex + "\"", response.getHeader("ETag"));
+    }
+
+    @Test
+    @DisplayName("a part with a checksum header is checked here, so it goes to storage without a length")
+    void partCheckedHereIsSentChunked() throws Exception {
+        when(storage.uploadPart(anyString(), anyString(), anyInt(), anyLong(), any(InputStream.class), any(), any()))
+                .thenAnswer(invocation -> {
+                    invocation.<InputStream>getArgument(4).readAllBytes();
+                    return part(1, 3, M1);
+                });
+        MockHttpServletRequest request = request("PUT", "/deepstorage/big.bin", "partNumber=1&uploadId=" + ID);
+        request.setContent("abc".getBytes(StandardCharsets.UTF_8));
+        request.addHeader("x-amz-checksum-crc32", "AAAAAA==");
+
+        assertError(400, "BadDigest", send(signed(request, "UNSIGNED-PAYLOAD")));
+        verify(storage).uploadPart(eq("big.bin"), eq(ID), eq(1), eq(-1L), any(InputStream.class), isNull(), isNull());
+    }
+
+    @Test
+    @DisplayName("a malformed part request never stores an object, and UploadPartCopy never stores an empty part")
+    void badPartRequests() throws Exception {
+        assertError(400, "InvalidArgument", send(signed(request("PUT", "/deepstorage/k", "partNumber=1"))));
+        for (String query : List.of("uploadId=" + ID, "uploadId=" + ID + "&partNumber=0",
+                "uploadId=" + ID + "&partNumber=10001", "uploadId=" + ID + "&partNumber=x")) {
+            assertError(400, "InvalidArgument", send(signed(request("PUT", "/deepstorage/k", query))));
+        }
+        assertError(404, "NoSuchUpload", send(signed(request("PUT", "/deepstorage/k", "uploadId=&partNumber=1"))));
+        MockHttpServletRequest copy = request("PUT", "/deepstorage/k", "partNumber=1&uploadId=" + ID);
+        copy.addHeader("x-amz-copy-source", "/deepstorage/other");
+        assertError(501, "NotImplemented", send(signed(copy)));
+        assertError(501, "NotImplemented", send(signed(request("GET", "/deepstorage/k", "partNumber=2"))));
+
+        verifyNoInteractions(storage);
+    }
+
+    @Test
+    @DisplayName("ListParts pages by part number")
+    void listParts() throws Exception {
+        when(storage.listParts("big.bin", ID)).thenReturn(new ListPartsResponse(ID, "big.bin",
+                List.of(part(1, 5, M1), part(3, 6, M2), part(9, 7, null))));
+
+        String first = xml(send(signed(request("GET", "/deepstorage/big.bin", "max-parts=2&uploadId=" + ID))));
+        assertTrue(first.contains("<NextPartNumberMarker>3</NextPartNumberMarker><MaxParts>2</MaxParts>"
+                + "<IsTruncated>true</IsTruncated>"), first);
+        assertTrue(first.contains("<PartNumber>1</PartNumber>") && first.contains("<PartNumber>3</PartNumber>"), first);
+        assertTrue(first.contains(M1) && !first.contains("<PartNumber>9</PartNumber>"), first);
+
+        String second = xml(send(signed(request("GET", "/deepstorage/big.bin", "part-number-marker=3&uploadId=" + ID))));
+        assertTrue(second.contains("<IsTruncated>false</IsTruncated><Part><PartNumber>9</PartNumber>"), second);
+
+        String none = xml(send(signed(request("GET", "/deepstorage/big.bin", "max-parts=0&uploadId=" + ID))));
+        assertTrue(none.contains("<IsTruncated>false</IsTruncated>"), "or a client would page forever: " + none);
+    }
+
+    @Test
+    @DisplayName("CompleteMultipartUpload reads escaped and bare ETags, and answers the composite MD5 ETag")
+    void completeMultipart() throws Exception {
+        when(storage.completeUpload(eq("big.bin"), eq(ID), any())).thenReturn(
+                new ObjectMetadata("big.bin", 11, "ab".repeat(32), "x/y", NOW, List.of(), 2, "3".repeat(32)));
+        when(storage.listParts("big.bin", ID)).thenReturn(new ListPartsResponse(ID, "big.bin",
+                List.of(part(1, 5, M1), part(2, 6, M2), part(3, 100, M2))));
+
+        MockHttpServletResponse response = complete("<CompleteMultipartUpload xmlns=\"" + S3Xml.NAMESPACE + "\">"
+                + partXml(1, "&quot;" + M1 + "&#34;") + partXml(2, M2) + "</CompleteMultipartUpload>",
+                "x-amz-mp-object-size", "11");
+
+        assertEquals(200, response.getStatus(), xml(response));
+        assertTrue(xml(response).contains("3".repeat(32) + "-2"), xml(response));
+        verify(storage).completeUpload("big.bin", ID, new CompleteMultipartUploadRequest(List.of(
+                new CompleteMultipartUploadRequest.Part(1, "\"" + M1 + "\""), new CompleteMultipartUploadRequest.Part(2, M2))));
+    }
+
+    @Test
+    @DisplayName("a completion that is malformed, or asks for a check this server cannot make, completes nothing")
+    void refusedCompletions() throws Exception {
+        String open = "<CompleteMultipartUpload>";
+        String close = "</CompleteMultipartUpload>";
+        String valid = open + partXml(1, M1) + close;
+        when(storage.listParts("big.bin", ID)).thenReturn(new ListPartsResponse(ID, "big.bin", List.of(part(1, 5, M1))));
+
+        assertError(400, "InvalidPartOrder", complete(open + partXml(2, M2) + partXml(1, M1) + close));
+        assertError(400, "InvalidPartOrder", complete(open + partXml(1, M1) + partXml(1, M1) + close));
+        assertError(400, "MalformedXML", complete(open + close));
+        assertError(400, "MalformedXML", complete(open + "<Part><PartNumber>1</PartNumber></Part>" + close));
+        assertError(400, "MalformedXML", complete(open + "<Part><PartNumber>x</PartNumber><ETag>e</ETag></Part>" + close));
+        assertError(400, "MalformedXML", complete("<!DOCTYPE d [<!ENTITY x SYSTEM \"file:///etc/passwd\">]>"
+                + open + partXml(1, "&x;") + close));
+        assertError(400, "InvalidRequest", complete(valid, "x-amz-mp-object-size", "6"));
+        assertError(501, "NotImplemented", complete(valid, "If-None-Match", "*"));
+        assertError(501, "NotImplemented", complete(valid, "x-amz-checksum-crc32", "AAAAAA=="));
+
+        verify(storage, never()).completeUpload(anyString(), anyString(), any());
+    }
+
+    @Test
+    @DisplayName("Abort is 204 and never deletes the object; storage's refusals become NoSuchUpload and InvalidPart")
+    void abortAndErrors() throws Exception {
+        assertEquals(204, send(signed(request("DELETE", "/deepstorage/k", "uploadId=" + ID))).getStatus());
+        verify(storage).abortUpload("k", ID);
+        assertError(404, "NoSuchUpload", send(signed(request("DELETE", "/deepstorage/k", "uploadId="))));
+        verify(storage, never()).delete(anyString());
+
+        doThrow(problem(HttpStatus.NOT_FOUND, "Upload not found")).when(storage).abortUpload("gone", ID);
+        assertError(404, "NoSuchUpload", send(signed(request("DELETE", "/deepstorage/gone", "uploadId=" + ID))));
+
+        when(storage.completeUpload(anyString(), anyString(), any())).thenThrow(problem(HttpStatus.BAD_REQUEST, "Invalid part"));
+        assertError(400, "InvalidPart", complete("<CompleteMultipartUpload>" + partXml(1, M1) + "</CompleteMultipartUpload>"));
     }
 }

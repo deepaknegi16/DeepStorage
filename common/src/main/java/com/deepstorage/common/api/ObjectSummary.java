@@ -13,7 +13,8 @@ import java.time.Instant;
  *              {@code parts} is 0, otherwise the SHA-256 over its parts' raw digests
  * @param parts 0 for an object stored by a single upload, otherwise its multipart part count.
  *              Boxed so that JSON without the field still reads: absent means 0
- * @param md5   hex MD5 of the whole object, or null when none is recorded
+ * @param md5   hex MD5 of the whole object when {@code parts} is 0, otherwise the MD5 over its
+ *              parts' raw MD5 digests; null when none is recorded
  */
 public record ObjectSummary(
         String key,
@@ -51,14 +52,12 @@ public record ObjectSummary(
 
     /**
      * The ETag as the S3 API presents it: {@code "<md5>"} when an MD5 is recorded, which is what S3
-     * clients check a single upload against. Otherwise the SHA-256 form without its prefix,
+     * clients check a single upload against, or {@code "<md5>-<parts>"} for a multipart object, as
+     * S3 computes it. Otherwise the SHA-256 form without its prefix,
      * {@code "<hex>"} or {@code "<hex>-<parts>"}: 64 hex characters, so no client mistakes it for
      * an MD5 and checks it against the bytes.
      */
     public String s3Etag() {
-        if (md5 != null) {
-            return "\"" + md5 + "\"";
-        }
-        return "\"" + etag + (parts > 0 ? "-" + parts : "") + "\"";
+        return "\"" + (md5 != null ? md5 : etag) + (parts > 0 ? "-" + parts : "") + "\"";
     }
 }

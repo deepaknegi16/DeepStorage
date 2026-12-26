@@ -1,6 +1,8 @@
 package com.deepstorage.data.s3;
 
+import com.deepstorage.common.api.CompleteMultipartUploadRequest;
 import com.deepstorage.common.api.ObjectSummary;
+import com.deepstorage.common.api.UploadedPart;
 
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLOutputFactory;
@@ -245,6 +247,97 @@ final class S3Xml {
             throw new S3Exception(400, "MalformedXML", "A delete request names 1 to 1000 keys, not " + keys.size() + ".");
         }
         return new DeleteRequest(keys, quiet);
+    }
+
+    // --- multipart uploads --------------------------------------------------------------------
+
+    static byte[] initiateMultipartUpload(String bucket, String key, String uploadId) {
+        return document("InitiateMultipartUploadResult", xml -> {
+            element(xml, "Bucket", bucket);
+            element(xml, "Key", key);
+            element(xml, "UploadId", uploadId);
+        });
+    }
+
+    /** @param parts the page: the stored parts after {@code marker}, at most {@code maxParts} of them */
+    static byte[] listParts(String bucket, String key, String uploadId, int marker, int maxParts,
+                            List<UploadedPart> parts, boolean truncated) {
+        return document("ListPartsResult", xml -> {
+            element(xml, "Bucket", bucket);
+            element(xml, "Key", key);
+            element(xml, "UploadId", uploadId);
+            for (String who : List.of("Initiator", "Owner")) {
+                xml.writeStartElement(who);
+                element(xml, "ID", OWNER);
+                element(xml, "DisplayName", OWNER);
+                xml.writeEndElement();
+            }
+            element(xml, "StorageClass", "STANDARD");
+            element(xml, "PartNumberMarker", marker);
+            element(xml, "NextPartNumberMarker", parts.isEmpty() ? marker : parts.getLast().partNumber());
+            element(xml, "MaxParts", maxParts);
+            element(xml, "IsTruncated", truncated);
+            for (UploadedPart part : parts) {
+                xml.writeStartElement("Part");
+                element(xml, "PartNumber", part.partNumber());
+                element(xml, "LastModified", timestamp(part.createdAt()));
+                element(xml, "ETag", part.s3Etag());
+                element(xml, "Size", part.size());
+                xml.writeEndElement();
+            }
+        });
+    }
+
+    static byte[] completeMultipartUpload(String location, String bucket, String key, String etag) {
+        return document("CompleteMultipartUploadResult", xml -> {
+            element(xml, "Location", location);
+            element(xml, "Bucket", bucket);
+            element(xml, "Key", key);
+            element(xml, "ETag", etag);
+        });
+    }
+
+    /**
+     * The part list of a CompleteMultipartUpload request. Per-part checksums in it are not read: each
+     * part was checked against its checksum when it was uploaded, and the ETag names those bytes.
+     */
+    static CompleteMultipartUploadRequest parseComplete(InputStream in) {
+        List<CompleteMultipartUploadRequest.Part> parts = new ArrayList<>();
+        try {
+            XMLStreamReader xml = INPUT.createXMLStreamReader(in);
+            String number = null;
+            String etag = null;
+            while (xml.hasNext()) {
+                int event = xml.next();
+                if (event == XMLStreamConstants.DTD) {
+                    throw new S3Exception(400, "MalformedXML", "DTDs are not allowed.");
+                }
+                if (event == XMLStreamConstants.START_ELEMENT) {
+                    switch (xml.getLocalName()) {
+                        case "Part" -> {
+                            number = null;
+                            etag = null;
+                        }
+                        case "PartNumber" -> number = xml.getElementText().strip();
+                        case "ETag" -> etag = xml.getElementText().strip();
+                        default -> { }
+                    }
+                } else if (event == XMLStreamConstants.END_ELEMENT && xml.getLocalName().equals("Part")) {
+                    if (number == null || etag == null) {
+                        throw new S3Exception(400, "MalformedXML", "Every Part needs a PartNumber and an ETag.");
+                    }
+                    parts.add(new CompleteMultipartUploadRequest.Part(Integer.parseInt(number), etag));
+                }
+            }
+        } catch (XMLStreamException e) {
+            throw new S3Exception(400, "MalformedXML", "The XML you provided was not well-formed.");
+        } catch (NumberFormatException e) {
+            throw new S3Exception(400, "MalformedXML", "A PartNumber must be an integer.");
+        }
+        if (parts.isEmpty()) {
+            throw new S3Exception(400, "MalformedXML", "A completion must list at least one part.");
+        }
+        return new CompleteMultipartUploadRequest(parts);
     }
 
     record DeleteFailure(String key, String code, String message) {

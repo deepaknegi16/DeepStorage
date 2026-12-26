@@ -207,4 +207,33 @@ class InternalUploadControllerIntegrationTest {
             return files.filter(Files::isRegularFile).count();
         }
     }
+
+    @Test
+    @DisplayName("the S3 gateway's contract: declared digests enforced, MD5s reported, the composite MD5 ETag on reads")
+    void s3Contract() throws Exception {
+        String key = "s3.bin";
+        byte[] p1 = random(CHUNK + 5, 11);
+        byte[] p2 = random(9, 12);
+        MessageDigest md5 = MessageDigest.getInstance("MD5");
+        byte[] m1 = md5.digest(p1);
+        byte[] m2 = md5.digest(p2);
+        String id = initiate(key, "application/octet-stream");
+
+        HttpResponse<String> refused = send(HttpRequest.newBuilder(uri("/internal/uploads/" + id + "/parts/1", key))
+                .header("X-DeepStorage-Expected-MD5", HexFormat.of().formatHex(m2))
+                .PUT(HttpRequest.BodyPublishers.ofByteArray(p1)).build());
+        assertEquals(400, refused.statusCode());
+        assertTrue(refused.body().contains("\"algorithm\":\"md5\""), refused.body());
+
+        assertEquals(HexFormat.of().formatHex(m1), field(putPart(key, id, 1, p1, false).body(), "md5"));
+        assertEquals(200, putPart(key, id, 2, p2, false).statusCode());
+        assertEquals(201, complete(key, id, "{\"parts\":[{\"partNumber\":1,\"etag\":\"" + HexFormat.of().formatHex(m1)
+                + "\"},{\"partNumber\":2,\"etag\":\"" + HexFormat.of().formatHex(m2) + "\"}]}").statusCode());
+
+        md5.update(m1);
+        String composite = HexFormat.of().formatHex(md5.digest(m2)) + "-2";
+        assertEquals(composite, get(key).headers().firstValue("X-DeepStorage-Content-MD5").orElseThrow());
+        assertEquals(206, send(HttpRequest.newBuilder(uri("/internal/objects", key)).header("Range", "bytes=0-1")
+                .header("If-Range", "\"" + composite + "\"").GET().build()).statusCode());
+    }
 }

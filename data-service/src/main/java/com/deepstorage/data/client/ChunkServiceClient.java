@@ -68,14 +68,17 @@ public class ChunkServiceClient {
      */
     public ObjectMetadata upload(String key, String contentType, long contentLength, InputStream body,
                                  String expectedSha256, String expectedMd5) {
-        return streamUp(OBJECTS, key, contentType, contentLength, body, ObjectMetadata.class, headers -> {
-            if (expectedSha256 != null) {
-                headers.set(InternalHeaders.EXPECTED_SHA256, expectedSha256);
-            }
-            if (expectedMd5 != null) {
-                headers.set(InternalHeaders.EXPECTED_MD5, expectedMd5);
-            }
-        });
+        return streamUp(OBJECTS, key, contentType, contentLength, body, ObjectMetadata.class,
+                headers -> expectDigests(headers, expectedSha256, expectedMd5));
+    }
+
+    private static void expectDigests(HttpHeaders headers, String expectedSha256, String expectedMd5) {
+        if (expectedSha256 != null) {
+            headers.set(InternalHeaders.EXPECTED_SHA256, expectedSha256);
+        }
+        if (expectedMd5 != null) {
+            headers.set(InternalHeaders.EXPECTED_MD5, expectedMd5);
+        }
     }
 
     /**
@@ -127,6 +130,12 @@ public class ChunkServiceClient {
 
     /** Streams one part; never buffers it. See {@link #upload} for {@code contentLength}. */
     public UploadedPart uploadPart(String key, String uploadId, int partNumber, long contentLength, InputStream body) {
+        return uploadPart(key, uploadId, partNumber, contentLength, body, null, null);
+    }
+
+    /** As above, asking storage to refuse the part unless it has these hex digests; either may be null. */
+    public UploadedPart uploadPart(String key, String uploadId, int partNumber, long contentLength, InputStream body,
+                                   String expectedSha256, String expectedMd5) {
         return client.put()
                 .uri(builder -> builder.path(UPLOADS).pathSegment("{uploadId}", "parts", Integer.toString(partNumber))
                         .queryParam("key", "{key}").build(uploadId, key))
@@ -135,6 +144,7 @@ public class ChunkServiceClient {
                     if (contentLength >= 0) {
                         headers.setContentLength(contentLength);
                     }
+                    expectDigests(headers, expectedSha256, expectedMd5);
                 })
                 .body(out -> body.transferTo(out))
                 .exchange((request, response) -> requireSuccess(response).bodyTo(UploadedPart.class), false);

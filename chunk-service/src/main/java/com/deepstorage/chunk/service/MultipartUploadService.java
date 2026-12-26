@@ -49,7 +49,8 @@ import java.util.Optional;
  * <h2>The ETag</h2>
  * The object's ETag is the SHA-256 over its parts' raw SHA-256 digests, rendered with a
  * {@code -<parts>} suffix. A digest of the object's own bytes would need every byte read back at
- * completion, which for the objects this exists for means minutes inside one request.
+ * completion, which for the objects this exists for means minutes inside one request. The same
+ * scheme over the parts' MD5s is recorded too: it is the ETag S3 defines for a multipart object.
  *
  * <h2>Abandoned uploads</h2>
  * Parts hold committed references, so the orphan sweep will never reclaim them. An upload with
@@ -100,6 +101,19 @@ public class MultipartUploadService {
      *                                 the body is read and again when the part is committed
      */
     public UploadedPart uploadPart(String key, String uploadId, int partNumber, InputStream in) throws IOException {
+        return uploadPart(key, uploadId, partNumber, in, null, null);
+    }
+
+    /**
+     * As {@link #uploadPart(String, String, int, InputStream)}, refusing the part unless its bytes
+     * have the digests the client declared. A refused part leaves any earlier one in place.
+     *
+     * @param expectedSha256 hex, or null for no check
+     * @param expectedMd5    hex, or null for no check
+     * @throws DigestMismatchException if either digest differs
+     */
+    public UploadedPart uploadPart(String key, String uploadId, int partNumber, InputStream in,
+                                   String expectedSha256, String expectedMd5) throws IOException {
         if (partNumber < 1 || partNumber > MAX_PART_NUMBER) {
             throw new IllegalArgumentException(
                     "partNumber must be between 1 and " + MAX_PART_NUMBER + ", was " + partNumber);
@@ -107,8 +121,9 @@ public class MultipartUploadService {
         requireUpload(key, uploadId);
         return storage.storeThenCommit(key + " part " + partNumber + " of " + uploadId, in,
                 (size, sha256, md5, chunkHashes) -> {
+                    DigestMismatchException.check(expectedSha256, sha256, expectedMd5, md5);
                     PartMetadata part = new PartMetadata(uploadId, partNumber, size, sha256,
-                            Instant.now(clock), chunkHashes);
+                            Instant.now(clock), chunkHashes, md5);
                     return new ObjectStorageService.Committed<>(part.toUploadedPart(), metadata.commitPart(part));
                 });
     }
@@ -151,7 +166,9 @@ public class MultipartUploadService {
         for (PartMetadata part : stored) {
             byNumber.put(part.partNumber(), part);
         }
-        MessageDigest composite = newSha256();
+        MessageDigest composite = newDigest("SHA-256");
+        MessageDigest compositeMd5 = newDigest("MD5");
+        boolean everyPartHasMd5 = true;
         HexFormat hex = HexFormat.of();
         List<String> chunkHashes = new ArrayList<>();
         long size = 0;
@@ -167,16 +184,23 @@ public class MultipartUploadService {
             if (part == null) {
                 throw new InvalidPartException(number, "part " + number + " has not been uploaded");
             }
-            if (!part.etag().equals(ref.bareEtag())) {
+            String given = ref.bareEtag();
+            if (!given.equals(part.etag()) && !given.equals(part.md5())) {
                 throw new InvalidPartException(number, "part " + number + " is stored with ETag \"sha256:"
                         + part.etag() + "\", not " + ref.etag() + "; it may have been uploaded again since");
             }
             composite.update(hex.parseHex(part.etag()));
+            if (part.md5() == null) {
+                everyPartHasMd5 = false;   // stored before MD5s were: the object gets none either
+            } else {
+                compositeMd5.update(hex.parseHex(part.md5()));
+            }
             chunkHashes.addAll(part.chunkHashes());
             size += part.size();
         }
         return new ObjectMetadata(upload.key(), size, hex.formatHex(composite.digest()), upload.contentType(),
-                now, chunkHashes, wanted.size());
+                now, chunkHashes, wanted.size(),
+                everyPartHasMd5 ? hex.formatHex(compositeMd5.digest()) : null);
     }
 
     /** Discards the upload and every part stored for it. */
@@ -235,11 +259,11 @@ public class MultipartUploadService {
                 .orElseThrow(() -> new UploadNotFoundException(uploadId));
     }
 
-    private static MessageDigest newSha256() {
+    private static MessageDigest newDigest(String algorithm) {
         try {
-            return MessageDigest.getInstance("SHA-256");
+            return MessageDigest.getInstance(algorithm);
         } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 is required by every Java platform", e);
+            throw new IllegalStateException(algorithm + " is required by every Java platform", e);
         }
     }
 }

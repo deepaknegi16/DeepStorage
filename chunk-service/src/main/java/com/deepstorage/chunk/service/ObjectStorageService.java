@@ -98,12 +98,7 @@ public class ObjectStorageService {
     public ObjectMetadata ingest(String key, String contentType, InputStream in,
                                  String expectedSha256, String expectedMd5) throws IOException {
         return storeThenCommit(key, in, (size, sha256, md5, chunkHashes) -> {
-            if (expectedSha256 != null && !expectedSha256.equalsIgnoreCase(sha256)) {
-                throw new DigestMismatchException("sha256", expectedSha256, sha256);
-            }
-            if (expectedMd5 != null && !expectedMd5.equalsIgnoreCase(md5)) {
-                throw new DigestMismatchException("md5", expectedMd5, md5);
-            }
+            DigestMismatchException.check(expectedSha256, sha256, expectedMd5, md5);
             ObjectMetadata stored = new ObjectMetadata(
                     key,
                     size,

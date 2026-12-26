@@ -470,4 +470,78 @@ class MultipartUploadServiceTest {
             return now;
         }
     }
+
+    // --- MD5s, for the S3 API -------------------------------------------------------------------
+
+    private static byte[] md5(byte[]... content) throws Exception {
+        return MessageDigest.getInstance("MD5").digest(concat(content));
+    }
+
+    private static String hex(byte[] raw) {
+        return HexFormat.of().formatHex(raw);
+    }
+
+    @Test
+    @DisplayName("completing by the parts' MD5s gives S3's composite ETag, and leaves the native one as it was")
+    void s3Etag() throws Exception {
+        byte[] p1 = random(CHUNK + 1, 1);
+        byte[] p2 = random(10, 2);
+        MultipartUpload upload = uploads.initiate("k", null);
+        UploadedPart first = part(upload, 1, p1);
+        UploadedPart second = part(upload, 2, p2);
+        assertEquals("\"" + hex(md5(p1)) + "\"", first.s3Etag());
+
+        ObjectMetadata object = uploads.complete("k", upload.uploadId(), new CompleteMultipartUploadRequest(
+                List.of(new Part(1, first.s3Etag()), new Part(2, second.md5()))));
+
+        assertEquals("\"" + hex(md5(md5(p1), md5(p2))) + "-2\"", object.toSummary().s3Etag());
+        assertEquals("\"sha256:" + hex(sha256(concat(sha256(p1), sha256(p2)))) + "-2\"", object.toSummary().etagHeader());
+        assertArrayEquals(concat(p1, p2), read("k"));
+    }
+
+    @Test
+    @DisplayName("the MD5 of a part since replaced is refused, like its SHA-256")
+    void staleMd5() throws Exception {
+        MultipartUpload upload = uploads.initiate("k", null);
+        UploadedPart old = part(upload, 1, random(10, 1));
+        part(upload, 1, random(10, 2));
+
+        assertThrows(InvalidPartException.class, () -> uploads.complete("k", upload.uploadId(),
+                new CompleteMultipartUploadRequest(List.of(new Part(1, old.s3Etag())))));
+    }
+
+    @Test
+    @DisplayName("a part stored before MD5s were recorded still completes, and the object claims no MD5")
+    void partWithoutMd5() throws Exception {
+        MultipartUpload upload = uploads.initiate("k", null);
+        UploadedPart current = part(upload, 1, random(10, 1));
+        String chunk = hex(sha256(random(10, 2)));
+        metadata.retain(chunk);
+        metadata.commitPart(new com.deepstorage.chunk.metadata.PartMetadata(upload.uploadId(), 2, 10, chunk, T0, List.of(chunk)));
+
+        ObjectMetadata object = uploads.complete("k", upload.uploadId(), new CompleteMultipartUploadRequest(
+                List.of(new Part(1, current.s3Etag()), new Part(2, chunk))));
+
+        assertEquals(null, object.md5());
+        assertEquals("\"" + object.etag() + "-2\"", object.toSummary().s3Etag(), "64 hex, not mistaken for an MD5");
+    }
+
+    @Test
+    @DisplayName("a part whose bytes do not have the declared digest is refused, keeping the earlier part and no new blobs")
+    void declaredDigests() throws Exception {
+        byte[] good = random(2 * CHUNK, 1);
+        byte[] bad = random(2 * CHUNK, 2);
+        MultipartUpload upload = uploads.initiate("k", null);
+        UploadedPart kept = uploads.uploadPart("k", upload.uploadId(), 1, new ByteArrayInputStream(good),
+                hex(sha256(good)), hex(md5(good)));
+        long before = blobCount();
+
+        assertEquals("md5", assertThrows(DigestMismatchException.class, () -> uploads.uploadPart("k", upload.uploadId(), 1,
+                new ByteArrayInputStream(bad), null, hex(md5(good)))).algorithm());
+        assertEquals("sha256", assertThrows(DigestMismatchException.class, () -> uploads.uploadPart("k", upload.uploadId(), 1,
+                new ByteArrayInputStream(bad), hex(sha256(good)), null)).algorithm());
+
+        assertEquals(List.of(kept), uploads.listParts("k", upload.uploadId()).parts());
+        assertEquals(before, blobCount());
+    }
 }

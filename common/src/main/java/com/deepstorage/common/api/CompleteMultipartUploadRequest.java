@@ -19,7 +19,8 @@ public record CompleteMultipartUploadRequest(List<Part> parts) {
 
     /**
      * @param etag the part's ETag, either bare hex or as the {@code ETag} header carried it
-     *             ({@code "sha256:<hex>"}, quotes included)
+     *             ({@code "sha256:<hex>"}, quotes included). The part's hex MD5 is accepted too:
+     *             that is the ETag S3 clients are given
      */
     public record Part(int partNumber, String etag) {
 

@@ -14,6 +14,21 @@ public class DigestMismatchException extends RuntimeException {
         this.algorithm = algorithm;
     }
 
+    /**
+     * Throws unless the stored digests are the declared ones.
+     *
+     * @param expectedSha256 hex, or null for no check
+     * @param expectedMd5    hex, or null for no check
+     */
+    static void check(String expectedSha256, String sha256, String expectedMd5, String md5) {
+        if (expectedSha256 != null && !expectedSha256.equalsIgnoreCase(sha256)) {
+            throw new DigestMismatchException("sha256", expectedSha256, sha256);
+        }
+        if (expectedMd5 != null && !expectedMd5.equalsIgnoreCase(md5)) {
+            throw new DigestMismatchException("md5", expectedMd5, md5);
+        }
+    }
+
     public String algorithm() {
         return algorithm;
     }

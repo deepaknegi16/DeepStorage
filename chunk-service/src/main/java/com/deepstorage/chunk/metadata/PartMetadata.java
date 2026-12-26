@@ -16,6 +16,7 @@ import java.util.Map;
  * of a multipart upload &mdash; a part acknowledged yesterday must still be there today.
  *
  * @param etag hex SHA-256 of the part's bytes
+ * @param md5  hex MD5 of the part's bytes, or null for a part stored before MD5s were recorded
  */
 public record PartMetadata(
         String uploadId,
@@ -23,14 +24,21 @@ public record PartMetadata(
         long size,
         String etag,
         Instant createdAt,
-        List<String> chunkHashes) {
+        List<String> chunkHashes,
+        String md5) {
 
     public PartMetadata {
         chunkHashes = List.copyOf(chunkHashes);
     }
 
+    /** A part with no MD5 recorded. */
+    public PartMetadata(String uploadId, int partNumber, long size, String etag, Instant createdAt,
+                        List<String> chunkHashes) {
+        this(uploadId, partNumber, size, etag, createdAt, chunkHashes, null);
+    }
+
     public UploadedPart toUploadedPart() {
-        return new UploadedPart(partNumber, size, etag, createdAt);
+        return new UploadedPart(partNumber, size, etag, createdAt, md5);
     }
 
     /**

@@ -23,7 +23,10 @@ public final class InternalHeaders {
     /** On upload: hex MD5 the body must have ({@code Content-MD5}, decoded). As above. */
     public static final String EXPECTED_MD5 = "X-DeepStorage-Expected-MD5";
 
-    /** On download and HEAD: the object's hex MD5, when one is recorded. */
+    /**
+     * On download and HEAD, when an MD5 is recorded: the object's S3 ETag, unquoted. That is its hex
+     * MD5, or {@code <md5>-<parts>} for an object assembled from a multipart upload.
+     */
     public static final String CONTENT_MD5 = "X-DeepStorage-Content-MD5";
 
     private InternalHeaders() {

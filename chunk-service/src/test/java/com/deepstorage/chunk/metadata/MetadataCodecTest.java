@@ -298,4 +298,23 @@ class MetadataCodecTest {
         assertThrows(IllegalArgumentException.class, () -> MetadataCodec.encodeObject(
                 new ObjectMetadata("k", 1, hash("e"), "x/y", Instant.EPOCH, List.of(), 0, "abcd")));
     }
+
+    @Test
+    @DisplayName("a part with an MD5 round-trips as version 2; one without is still version 1, byte for byte")
+    void partMd5() throws Exception {
+        String id = "0123456789abcdef0123456789abcdef";
+        PartMetadata without = new PartMetadata(id, 1, 3, hash("p"), Instant.EPOCH, List.of(hash("A")));
+        PartMetadata with = new PartMetadata(id, 1, 3, hash("p"), Instant.EPOCH, List.of(hash("A")),
+                "900150983cd24fb0d6963f7d28e17f72");
+
+        byte[] old = MetadataCodec.encodePart(without);
+        byte[] current = MetadataCodec.encodePart(with);
+
+        assertEquals(MetadataCodec.PART_VERSION, old[0]);
+        assertEquals(1 + 8 + 12 + 4 + 32 + 32, old.length);
+        assertEquals(without, MetadataCodec.decodePart(id, 1, old), "a part from before MD5s still reads");
+        assertEquals(MetadataCodec.PART_VERSION_MD5, current[0]);
+        assertEquals(old.length + 16, current.length);
+        assertEquals(with, MetadataCodec.decodePart(id, 1, current));
+    }
 }

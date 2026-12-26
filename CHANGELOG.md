@@ -10,7 +10,34 @@ written with `pending` and the hash is filled in by the next commit that touches
 
 ## Unreleased
 
-### S3-compatible API, first slice — `pending` · 2026-12-20
+### S3 multipart upload — `pending` · 2026-12-26
+
+Roadmap item 9, second slice. S3 tools switch to multipart for large files, so they now work with
+their default settings.
+
+- CreateMultipartUpload, UploadPart, ListParts (paged), CompleteMultipartUpload and
+  AbortMultipartUpload, on top of the native multipart upload: an upload is the same upload in both
+  APIs, with the same durability, restart and 7-day expiry behaviour.
+- A part's body goes through the same checks as PutObject's: signed hash, `Content-MD5`,
+  `aws-chunked` signatures and `x-amz-checksum-*`, all before the part is committed. A refused part
+  leaves the one it would have replaced.
+- ETags are S3's: a part's is its MD5, the object's `"<md5 of the parts' MD5s>-<parts>"`. The native
+  `sha256:` ETags are unchanged. A completion may name parts by either digest.
+- Storage: part records gain a version 2 with an MD5. Version 1 parts still read, so an upload in
+  progress across the upgrade completes; its object shows the SHA-256 form. A part stored by this
+  build needs this build or later to read.
+- Refused, not ignored, on completion: `If-Match`/`If-None-Match` and a whole-object checksum (`501`).
+  `x-amz-mp-object-size` is checked.
+- A PUT with a `partNumber` but no `uploadId` is a `400`, never an overwrite of the object; reading
+  an object by a `partNumber` above 1 is a `501`.
+- Not done: ListMultipartUploads, UploadPartCopy, S3's 5 MiB minimum part size (smaller parts are
+  accepted), and repeating a completion that already succeeded, which is `NoSuchUpload`.
+- Verified: 506 automated tests (+15); `scripts/s3.sh` 69/69 (+20) with boto3 against a
+  content-defined and a fixed store; `e2e.sh` 89/89; `durability.sh` 35/35; `memory.sh` 5/5; 1 GiB in
+  128 parts through S3 with data-service at `-Xmx128m`, byte-identical, 16 MiB live heap after; an
+  upload started on the previous build completed over S3 on this one, byte-identical.
+
+### S3-compatible API, first slice — `8b357bd` · 2026-12-20
 
 Roadmap item 9, first slice: enough for S3 tools to browse, upload, download and delete.
 
@@ -44,7 +71,7 @@ Roadmap item 9, first slice: enough for S3 tools to browse, upload, download and
   byte-identical, 15 MiB live heap after.
 - Not verified: S3 Browser itself, which runs only on Windows. Checked with boto3, the AWS SDK.
 
-### Fix: a `+` in a key was stored as a space — `pending` · 2026-12-20
+### Fix: a `+` in a key was stored as a space — `8b357bd` · 2026-12-20
 
 - `PUT /objects/a+b.txt` stored the key `a b.txt`, since Milestone 1. The storage client put the
   key into the internal query string as literal URI-template text, which Spring encodes only where
@@ -317,9 +344,7 @@ Roadmap item 1.
 Ordered by what they protect. A correctness defect comes before every feature.
 
 1. **The rest of the S3 surface** (item 9), moved ahead of items 7 and 8 by choice on 2026-12-20.
-   Multipart over S3 first, since S3 tools use it for every large file: it can reuse the native
-   multipart implementation, with S3's XML and an MD5 composite ETag. Then CopyObject (rename and
-   move), user metadata, presigned URLs.
+   CopyObject next (rename and move), then user metadata, presigned URLs, ListMultipartUploads.
 2. **Shared metadata tier** (item 7). The fix for single-instance, and the precondition for
    replication.
 3. **Replication** (item 8). Turns the scrub's "missing, report only" and the read path's

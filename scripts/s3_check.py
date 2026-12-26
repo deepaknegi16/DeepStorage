@@ -226,12 +226,68 @@ check("and creates nothing", exists("s3check/copy"), False)
 big = os.urandom(20 * 1024 * 1024)
 path = os.path.join(tempfile.mkdtemp(), "big.bin")
 open(path, "wb").write(big)
-check("a multipart upload_file is NotImplemented", code(lambda: s3.upload_file(path, BUCKET, "s3check/mp.bin")), "upload failed: NotImplemented")
-check("with the multipart threshold raised it uploads", code(lambda: s3.upload_file(path, BUCKET, "s3check/mp.bin",
-      Config=TransferConfig(multipart_threshold=5 * 1024 ** 3))), "ok")
+mp = "s3check/multi part+é.bin"
+check("UploadPartCopy is NotImplemented", code(lambda: s3.upload_part_copy(Bucket=BUCKET, Key=mp, UploadId="0" * 32,
+      PartNumber=1, CopySource=f"{BUCKET}/{key}")), "NotImplemented")
+
+section("multipart upload")
+
+
+def composite(*parts):
+    return f'"{md5(b"".join(hashlib.md5(p).digest() for p in parts))}-{len(parts)}"'
+
+
+MIB = 1024 * 1024
+check("upload_file with default settings uses multipart", code(lambda: s3.upload_file(path, BUCKET, mp,
+      ExtraArgs={"ContentType": "video/mp4"})), "ok")
+head = s3.head_object(Bucket=BUCKET, Key=mp)
+check("the ETag is S3's composite of 8 MiB parts", head["ETag"], composite(big[:8 * MIB], big[8 * MIB:16 * MIB], big[16 * MIB:]))
+check("size and content type", (head["ContentLength"], head["ContentType"]), (len(big), "video/mp4"))
+check("the listing shows the same ETag", [o["ETag"] for o in s3.list_objects_v2(Bucket=BUCKET, Prefix=mp)["Contents"]], [head["ETag"]])
 back = path + ".back"
-s3.download_file(BUCKET, "s3check/mp.bin", back)
-check("download_file is byte-identical", open(back, "rb").read() == big, True)
+s3.download_file(BUCKET, mp, back)
+check("download_file (parallel ranges) is byte-identical", open(back, "rb").read() == big, True)
+check("a range across a part boundary, pinned by the ETag", s3.get_object(Bucket=BUCKET, Key=mp, IfMatch=head["ETag"],
+      Range=f"bytes={8 * MIB - 5}-{8 * MIB + 4}")["Body"].read(), big[8 * MIB - 5:8 * MIB + 5])
+check("with signed payloads over an existing key", code(lambda: client(payload_signing_enabled=True).upload_file(path, BUCKET, mp)), "ok")
+check("raising the multipart threshold still sends one PutObject", (code(lambda: s3.upload_file(path, BUCKET, "s3check/single.bin",
+      Config=TransferConfig(multipart_threshold=5 * 1024 ** 3))), s3.head_object(Bucket=BUCKET, Key="s3check/single.bin")["ETag"]),
+      ("ok", f'"{md5(big)}"'))
+
+mk = "s3check/manual.bin"
+p1, p2, p3 = big[:5 * MIB], big[5 * MIB:10 * MIB], b"tail"
+up = s3.create_multipart_upload(Bucket=BUCKET, Key=mk)["UploadId"]
+part_args = dict(Bucket=BUCKET, Key=mk, UploadId=up)
+e3 = s3.upload_part(**part_args, PartNumber=3, Body=p3)["ETag"]
+e1 = s3.upload_part(**part_args, PartNumber=1, Body=p1, ContentMD5=base64.b64encode(hashlib.md5(p1).digest()).decode())["ETag"]
+stale = s3.upload_part(**part_args, PartNumber=2, Body=b"first try")["ETag"]
+e2 = s3.upload_part(**part_args, PartNumber=2, Body=p2)["ETag"]
+check("a part's ETag is its MD5", (e1, e2, e3), tuple(f'"{md5(p)}"' for p in (p1, p2, p3)))
+check("a part with a wrong Content-MD5 is BadDigest", code(lambda: s3.upload_part(**part_args, PartNumber=4, Body=b"abc", ContentMD5=wrong_md5)), "BadDigest")
+check("a part with a wrong CRC32 is BadDigest", code(lambda: s3.upload_part(**part_args, PartNumber=4, Body=b"x" * 5000, ChecksumCRC32="AAAAAA==")), "BadDigest")
+listed = [(p["PartNumber"], p["Size"], p["ETag"]) for page in s3.get_paginator("list_parts").paginate(
+    **part_args, PaginationConfig={"PageSize": 2}) for p in page.get("Parts", [])]
+check("ListParts pages through exactly the good parts", listed, [(1, len(p1), e1), (2, len(p2), e2), (3, len(p3), e3)])
+check("nothing is visible before completion", exists(mk), False)
+
+
+def finish(*parts, **more):
+    return s3.complete_multipart_upload(**part_args, **more, MultipartUpload={"Parts": [
+        {"PartNumber": n, "ETag": e} for n, e in parts]})
+
+
+check("a replaced part's ETag is InvalidPart", code(lambda: finish((1, e1), (2, stale), (3, e3))), "InvalidPart")
+check("a part never uploaded is InvalidPart", code(lambda: finish((1, e1), (7, e2))), "InvalidPart")
+check("parts out of order are InvalidPartOrder", code(lambda: finish((2, e2), (1, e1))), "InvalidPartOrder")
+check("the upload survives those and completes", finish((1, e1), (2, e2), (3, e3))["ETag"], composite(p1, p2, p3))
+check("byte-identical", s3.get_object(Bucket=BUCKET, Key=mk)["Body"].read() == p1 + p2 + p3, True)
+check("a completed upload is NoSuchUpload", code(lambda: s3.list_parts(**part_args)), "NoSuchUpload")
+
+part_args["UploadId"] = s3.create_multipart_upload(Bucket=BUCKET, Key=mk)["UploadId"]
+s3.upload_part(**part_args, PartNumber=1, Body=p2)
+check("AbortMultipartUpload", code(lambda: s3.abort_multipart_upload(**part_args)), "ok")
+check("a large part to an aborted upload is NoSuchUpload", code(lambda: s3.upload_part(**part_args, PartNumber=2, Body=big)), "NoSuchUpload")
+check("aborting left the object alone", s3.head_object(Bucket=BUCKET, Key=mk)["ETag"], composite(p1, p2, p3))
 
 section("delete")
 keys = [o["Key"] for p in s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix="s3check/")

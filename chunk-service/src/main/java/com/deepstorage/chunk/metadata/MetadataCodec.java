@@ -68,13 +68,16 @@ import java.util.List;
  * <h2>Part record layout</h2>
  * Keyed by upload id and part number, which are therefore not repeated in the value.
  * <pre>
- *   u8    version                  (currently 1)
+ *   u8    version                  (1, or 2 when an MD5 follows)
  *   i64   size
  *   i64   createdAt epoch seconds,  i32 nanos
  *   i32   chunk count
  *   32B   chunk hash, raw          x chunk count, in order
  *   32B   etag, raw
+ *   16B   MD5, raw                 (version 2 only)
  * </pre>
+ * Every part stored by this build has an MD5. Version 1 parts, from an upload that was in progress
+ * when the store was upgraded, still read and still complete.
  *
  * <h2>Reference-count layout</h2>
  * A big-endian {@code i64}. Eight bytes rather than four because a count is the number of chunk
@@ -97,6 +100,7 @@ final class MetadataCodec {
 
     static final byte UPLOAD_VERSION = 1;
     static final byte PART_VERSION = 1;
+    static final byte PART_VERSION_MD5 = 2;
 
     /** SHA-256, so every hash and etag is exactly this many raw bytes. */
     private static final int HASH_BYTES = 32;
@@ -176,9 +180,7 @@ final class MetadataCodec {
             if (version == VERSION_MD5) {
                 byte hasMd5 = in.readByte();
                 if (hasMd5 == 1) {
-                    byte[] raw = new byte[MD5_BYTES];
-                    in.readFully(raw);
-                    md5 = HEX.formatHex(raw);
+                    md5 = readMd5(in);
                 } else if (hasMd5 != 0) {
                     throw new IllegalStateException("Corrupt metadata record for " + key + ": MD5 flag " + hasMd5);
                 }
@@ -219,7 +221,7 @@ final class MetadataCodec {
     static byte[] encodePart(PartMetadata part) {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(64 + part.chunkHashes().size() * HASH_BYTES);
         try (DataOutputStream out = new DataOutputStream(bytes)) {
-            out.writeByte(PART_VERSION);
+            out.writeByte(part.md5() == null ? PART_VERSION : PART_VERSION_MD5);
             out.writeLong(part.size());
             writeInstant(out, part.createdAt());
             out.writeInt(part.chunkHashes().size());
@@ -227,6 +229,9 @@ final class MetadataCodec {
                 out.write(hashToBytes(hash));
             }
             out.write(hashToBytes(part.etag()));
+            if (part.md5() != null) {
+                out.write(md5ToBytes(part.md5()));
+            }
         } catch (IOException e) {
             throw new UncheckedIOException("Encoding part " + part.partNumber() + " of " + part.uploadId() + " failed", e);
         }
@@ -235,7 +240,10 @@ final class MetadataCodec {
 
     static PartMetadata decodePart(String uploadId, int partNumber, byte[] value) {
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(value))) {
-            requireVersion(in.readByte(), PART_VERSION, "part");
+            byte version = in.readByte();
+            if (version != PART_VERSION_MD5) {
+                requireVersion(version, PART_VERSION, "part");
+            }
             long size = in.readLong();
             Instant createdAt = readInstant(in);
             int chunkCount = in.readInt();
@@ -245,7 +253,8 @@ final class MetadataCodec {
             }
             List<String> chunkHashes = readHashes(in, chunkCount);
             String etag = readHash(in);
-            return new PartMetadata(uploadId, partNumber, size, etag, createdAt, chunkHashes);
+            String md5 = version == PART_VERSION_MD5 ? readMd5(in) : null;
+            return new PartMetadata(uploadId, partNumber, size, etag, createdAt, chunkHashes, md5);
         } catch (IOException e) {
             throw new UncheckedIOException("Decoding part " + partNumber + " of " + uploadId + " failed", e);
         }
@@ -310,6 +319,12 @@ final class MetadataCodec {
             throw new IllegalArgumentException("Expected a " + MD5_BYTES + "-byte MD5, got " + raw.length + " bytes: " + hex);
         }
         return raw;
+    }
+
+    private static String readMd5(DataInputStream in) throws IOException {
+        byte[] raw = new byte[MD5_BYTES];
+        in.readFully(raw);
+        return HEX.formatHex(raw);
     }
 
     private static String readHash(DataInputStream in) throws IOException {

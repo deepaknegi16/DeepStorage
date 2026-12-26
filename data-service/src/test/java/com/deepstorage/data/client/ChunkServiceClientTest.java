@@ -213,4 +213,20 @@ class ChunkServiceClientTest {
         assertEquals(java.util.List.of(), client.list("", 1).commonPrefixes(), "absent from an older build: empty");
         server.verify();
     }
+
+    @Test
+    @DisplayName("a part carries the digests storage must enforce")
+    void uploadPartWithDigests() {
+        server.expect(requestTo("http://chunk/internal/uploads/" + ID + "/parts/7?key=k.bin"))
+                .andExpect(header("X-DeepStorage-Expected-SHA256", "aa"))
+                .andExpect(header("X-DeepStorage-Expected-MD5", "bb"))
+                .andRespond(withStatus(HttpStatus.OK).header(HttpHeaders.CONTENT_TYPE, JSON).body(
+                        "{\"partNumber\":7,\"size\":3,\"etag\":\"ab\",\"createdAt\":\"2026-12-01T00:00:00Z\",\"md5\":\"bb\"}"));
+
+        UploadedPart part = client.uploadPart("k.bin", ID, 7, 3,
+                new java.io.ByteArrayInputStream("abc".getBytes()), "aa", "bb");
+
+        server.verify();
+        assertEquals("\"bb\"", part.s3Etag());
+    }
 }
